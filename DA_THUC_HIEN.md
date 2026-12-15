@@ -31,3 +31,11 @@
 - Them nhan dien `Q->S` dem Ben cang Nomad va `Q->Z` xac nhan tuong go Black Forest trong 3 phut dau.
 - Sua goi y Tay Ban Nha: Conquistador/linh thuoc sung khong huong sat thuong/tam ban tu nang cap cung; uu tien giap, Bloodlines, Husbandry va Ballistics.
 - Kiem thu tao/doc/ghi config, phim tuy chinh, hai chuoi ban do va goi y Tay Ban Nha; Pylance khong bao loi cu phap/diagnostic.
+
+## Bugfix v1.3.1
+
+- Chuyen handler F6-F9/Ctrl+F9 sang callback Tkinter qua `after(0, ...)`.
+- Khai bao prototype Win32 co `HWND` cho API doi style cua HUD.
+- Bo sung kiem tra modifier bang `keyboard.is_pressed` ket hop trang thai hook.
+- Chuyen phat am sang mot worker va `queue.Queue` de doc thong bao noi tiep nhau.
+- Giu nguyen tinh nang v1.3 va nguyen tac Anti-Cheat.

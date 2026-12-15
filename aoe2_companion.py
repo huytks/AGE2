@@ -1,6 +1,9 @@
 import copy
 import ctypes
+from ctypes import wintypes
 import json
+import logging
+import queue
 import re
 import sys
 import threading
@@ -349,20 +352,43 @@ DEFENSE_SCENARIOS = [
 class VoiceEngine:
     def __init__(self):
         self.enabled = True
+        self._speech_queue = queue.Queue()
+        self._queue_lock = threading.Lock()
+        self._closed = False
+        self._worker = threading.Thread(target=self._run_speech, daemon=True)
+        self._worker.start()
 
     def speak(self, text):
         if not self.enabled:
             return
-        threading.Thread(target=self._run_speech, args=(text,), daemon=True).start()
+        with self._queue_lock:
+            if not self._closed:
+                self._speech_queue.put(text)
 
-    def _run_speech(self, text):
-        try:
-            engine = pyttsx3.init()
-            engine.setProperty("rate", 185)
-            engine.say(text)
-            engine.runAndWait()
-        except Exception:
-            pass
+    def _run_speech(self):
+        engine = None
+        while True:
+            text = self._speech_queue.get()
+            try:
+                if text is None:
+                    return
+                if engine is None:
+                    engine = pyttsx3.init()
+                    engine.setProperty("rate", 185)
+                engine.say(text)
+                engine.runAndWait()
+            except Exception:
+                logging.exception("Voice engine failed while speaking")
+                engine = None
+            finally:
+                self._speech_queue.task_done()
+
+    def close(self):
+        with self._queue_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._speech_queue.put(None)
 
 
 class TacticalOverlay:
@@ -370,7 +396,7 @@ class TacticalOverlay:
         self.hotkeys = load_hotkey_config()
         self.win = tk.Toplevel(master)
         position_name = strategy_name.split(" (", 1)[0]
-        self.win.title(f"AoE2 HUD v1.3 | {map_name} | {position_name} | {civ_name}")
+        self.win.title(f"AoE2 HUD v1.3.1 | {map_name} | {position_name} | {civ_name}")
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
         self.win.attributes("-alpha", 0.88)
@@ -422,12 +448,24 @@ class TacticalOverlay:
         self._update_loop()
 
     def set_click_through(self, enable):
-        hwnd = ctypes.windll.user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
-        style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        user32 = ctypes.windll.user32
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowLongW.argtypes = [
+            wintypes.HWND, ctypes.c_int, ctypes.c_long
+        ]
+        user32.SetWindowLongW.restype = ctypes.c_long
+
+        window_handle = wintypes.HWND(self.win.winfo_id())
+        hwnd = user32.GetParent(window_handle) or window_handle
+        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         if enable:
-            ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED | WS_EX_TRANSPARENT)
+            new_style = style | WS_EX_LAYERED | WS_EX_TRANSPARENT
         else:
-            ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, (style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT)
+            new_style = (style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
 
     def _bind_drag(self):
         self.win.bind("<ButtonPress-1>", lambda e: setattr(self, "_drag_x", e.x) or setattr(self, "_drag_y", e.y))
@@ -553,7 +591,17 @@ class TacticalOverlay:
 
     def _matches_hotkey(self, binding, name):
         parts = binding.split("+")
-        return name == parts[-1] and self.held_modifiers == set(parts[:-1])
+        if name != parts[-1]:
+            return False
+
+        modifiers = set(self.held_modifiers)
+        for modifier in ("ctrl", "alt", "shift"):
+            if keyboard.is_pressed(modifier):
+                modifiers.add(modifier)
+            else:
+                modifiers.discard(modifier)
+        self.held_modifiers = modifiers
+        return modifiers == set(parts[:-1])
 
     def _on_key_event(self, event):
         name = (event.name or "").lower()
@@ -834,6 +882,9 @@ class TacticalOverlay:
         self.suspend_input_tracking()
 
     def toggle_compact(self):
+        self.win.after(0, self._toggle_compact_ui)
+
+    def _toggle_compact_ui(self):
         self.compact_mode = not self.compact_mode
         if self.compact_mode:
             self.detail_frame.pack_forget()
@@ -841,11 +892,17 @@ class TacticalOverlay:
             self.detail_frame.pack(fill="x")
 
     def toggle_lock(self):
+        self.win.after(0, self._toggle_lock_ui)
+
+    def _toggle_lock_ui(self):
         self.locked = not self.locked
         self.set_click_through(self.locked)
         self.lbl_lock.config(text="🔒" if self.locked else "✋ KÉO", fg="#90a4ae" if self.locked else "#00e5ff")
 
     def toggle_timer(self):
+        self.win.after(0, self._toggle_timer_ui)
+
+    def _toggle_timer_ui(self):
         self.running = not self.running
         if self.running:
             now = time.time()
@@ -860,9 +917,15 @@ class TacticalOverlay:
             winsound.Beep(440, 100)
 
     def cycle_tip(self):
+        self.win.after(0, self._cycle_tip_ui)
+
+    def _cycle_tip_ui(self):
         self.tip_idx = (self.tip_idx + 1) % len(DEFENSE_SCENARIOS)
 
     def reset_timer(self):
+        self.win.after(0, self._reset_timer_ui)
+
+    def _reset_timer_ui(self):
         self.running = False
         self.elapsed_real = 0.0
         self.last_step_idx = -1
@@ -1102,7 +1165,7 @@ class HotkeyDialog:
 class LauncherApp:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("AoE2:DE Tactical Companion v1.3")
+        self.root.title("AoE2:DE Tactical Companion v1.3.1")
         self.root.geometry("430x410")
         self.root.configure(bg="#181b20")
         self.root.resizable(False, False)
@@ -1117,10 +1180,12 @@ class LauncherApp:
         self.voice = VoiceEngine()
         self.hud = None
         self.hotkey_dialog = None
+        self.closing = False
         self._build_launcher()
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
 
     def _build_launcher(self):
-        tk.Label(self.root, text="AOE2:DE TACTICAL COMPANION v1.3", font=("Segoe UI", 12, "bold"), fg="#ffd54f", bg="#181b20").pack(pady=(15, 4))
+        tk.Label(self.root, text="AOE2:DE TACTICAL COMPANION v1.3.1", font=("Segoe UI", 12, "bold"), fg="#ffd54f", bg="#181b20").pack(pady=(15, 4))
         tk.Label(self.root, text="Lý thuyết chuẩn • Theo dõi phím thực tế • Công nghệ Văn minh", font=("Segoe UI", 8), fg="#90a4ae", bg="#181b20").pack(pady=(0, 14))
 
         frame = tk.Frame(self.root, bg="#181b20", padx=25)
@@ -1179,7 +1244,7 @@ class LauncherApp:
 
     def _hotkey_dialog_closed(self):
         self.hotkey_dialog = None
-        if self.hud and self.hud.win.winfo_exists():
+        if not self.closing and self.hud and self.hud.win.winfo_exists():
             try:
                 self.hud.resume_input_tracking(self.hotkeys)
             except (OSError, ValueError) as error:
@@ -1201,6 +1266,15 @@ class LauncherApp:
 
     def run(self):
         self.root.mainloop()
+
+    def close(self):
+        self.closing = True
+        if self.hud and self.hud.win.winfo_exists():
+            self.hud.stop_listeners()
+        if self.hotkey_dialog and self.hotkey_dialog.window.winfo_exists():
+            self.hotkey_dialog.close()
+        self.voice.close()
+        self.root.destroy()
 
 
 if __name__ == "__main__":

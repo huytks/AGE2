@@ -15,8 +15,8 @@
   - `CIV_PROFILES`: Từ điển 8 văn minh (`Tây Ban Nha`, `Franks`, `Burgundians`, `Romans`, `Britons`, `Khmer`, `Mongols`, `Bohemians`), mỗi mục gồm `passive` (nội tại) và `special_alerts` (mốc công nghệ theo thời gian).
   - `DEFENSE_SCENARIOS`: Danh sách 6 kịch bản phòng thủ & tàn cuộc lật nhanh bằng phím `F8`.
 - **Các lớp (Classes) chính:**
-  - `VoiceEngine`: Đọc thông báo tiếng Việt chạy luồng nền (`threading` + `pyttsx3`, `rate=185`) để không làm khựng giao diện.
-  - `TacticalOverlay`: Cửa sổ HUD không viền, hỗ trợ bật/tắt xuyên chuột (`F7`), thu gọn 1 dòng (`F6`), kéo thả tự do, đếm Live EAPM (cửa sổ 60s) và máy trạng thái nhận diện chuỗi phím (`_on_key_event`).
+  - `VoiceEngine`: Đọc thông báo tiếng Việt tuần tự bằng một worker nền (`queue.Queue` + `pyttsx3`, `rate=185`) để không làm khựng giao diện.
+  - `TacticalOverlay`: Cửa sổ HUD không viền, hỗ trợ bật/tắt xuyên chuột (`F7`), thu gọn 1 dòng (`F6`), kéo thả tự do, đếm Live EAPM (cửa sổ 60s) và máy trạng thái nhận diện chuỗi phím (`_on_key_event`); callback phím tắt chuyển cập nhật giao diện về luồng Tkinter qua `after`.
   - `LauncherApp` & `HotkeyDialog`: Giao diện chọn Bản đồ / Vị trí / Văn minh, bật tắt giọng nói và cửa sổ gán lại phím tắt lưu vào `config.json`.
 
 ## 4. Logic Chiến thuật & Ngoại lệ Cơ chế Game (Bắt buộc tuân thủ)
@@ -52,3 +52,7 @@
 - **Lệnh xuất file chạy độc lập (`.exe`):**
   ```powershell
   .\.venv\Scripts\pyinstaller.exe --noconsole --onefile --uac-admin --name "AoE2_Companion" aoe2_companion.py
+  ```
+
+## 7. Changelog
+- **Bugfix v1.3.1:** Chuyển callback F6–F9/Ctrl+F9 về luồng Tkinter bằng `after`; khai báo prototype Win32 an toàn cho HWND 64-bit; xác thực modifier bằng cả trạng thái hook và `keyboard.is_pressed`; tuần tự hóa giọng nói qua một worker và `queue.Queue`. Giữ nguyên tính năng v1.3 và nguyên tắc Anti-Cheat.
