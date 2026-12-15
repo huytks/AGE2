@@ -1,3 +1,4 @@
+import base64
 import copy
 import ctypes
 from ctypes import wintypes
@@ -5,7 +6,9 @@ import json
 import logging
 import queue
 import re
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -81,6 +84,16 @@ class HotkeyConfig(TypedDict):
     hud_reset_timer: str
     call_help: str
     hud_pos: Optional[List[int]]
+    voice_name: str
+    voice_rate: int
+
+
+class VoiceOption(TypedDict):
+    label: str
+    name: str
+    voice_id: str
+    backend: str
+    language: str
 
 
 HOTKEY_FIELD_GROUPS = (
@@ -195,7 +208,7 @@ def validate_hotkey_config(config: object) -> HotkeyConfig:
     if not isinstance(config, dict):
         raise ValueError("config.json phải chứa một đối tượng JSON.")
 
-    config_keys = set(DEFAULT_HOTKEYS) | {"hud_pos"}
+    config_keys = set(DEFAULT_HOTKEYS) | {"hud_pos", "voice_name", "voice_rate"}
     missing = config_keys - set(config)
     extra = set(config) - config_keys
     if missing or extra:
@@ -207,6 +220,12 @@ def validate_hotkey_config(config: object) -> HotkeyConfig:
         name: _validate_hotkey_binding(name, config[name])
         for name in DEFAULT_HOTKEYS
     }
+    voice_name = config["voice_name"]
+    voice_rate = config["voice_rate"]
+    if not isinstance(voice_name, str):
+        raise ValueError("voice_name phải là chuỗi.")
+    if type(voice_rate) is not int or not 140 <= voice_rate <= 220:
+        raise ValueError("voice_rate phải là số nguyên từ 140 đến 220.")
 
     for fields, description in (
         (("economy_house", "economy_lumber_camp", "economy_mill", "economy_farm",
@@ -239,7 +258,12 @@ def validate_hotkey_config(config: object) -> HotkeyConfig:
         raise ValueError("Phím tắt độc lập không được trùng với phím trong chuỗi xây dựng.")
     return cast(
         HotkeyConfig,
-        {**validated, "hud_pos": _validate_hud_position(config["hud_pos"])},
+        {
+            **validated,
+            "hud_pos": _validate_hud_position(config["hud_pos"]),
+            "voice_name": voice_name,
+            "voice_rate": voice_rate,
+        },
     )
 
 
@@ -254,13 +278,20 @@ def save_hotkey_config(config: object, path=CONFIG_PATH) -> None:
 def load_hotkey_config(path=CONFIG_PATH) -> HotkeyConfig:
     path = Path(path)
     if not path.exists():
-        defaults = {**DEFAULT_HOTKEYS, "hud_pos": None}
+        defaults = {
+            **DEFAULT_HOTKEYS,
+            "hud_pos": None,
+            "voice_name": "",
+            "voice_rate": 185,
+        }
         save_hotkey_config(defaults, path)
         return validate_hotkey_config(defaults)
 
     config = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(config, dict):
         config.setdefault("hud_pos", None)
+        config.setdefault("voice_name", "")
+        config.setdefault("voice_rate", 185)
     return validate_hotkey_config(config)
 
 
@@ -464,36 +495,288 @@ DEFENSE_SCENARIOS = [
 
 
 class VoiceEngine:
-    def __init__(self):
+    def __init__(self, voice_name="", voice_rate=185):
         self.enabled = True
         self._speech_queue = queue.Queue()
         self._queue_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._closed = False
+        self._voices_ready = threading.Event()
+        self._voices = []
+        self._selected_voice = None
+        self._requested_voice_name = voice_name
+        self._voice_rate = voice_rate
+        self.discovery_error = ""
         self._worker = threading.Thread(target=self._run_speech, daemon=True)
         self._worker.start()
 
-    def speak(self, text):
-        if not self.enabled:
+    @property
+    def voices_ready(self):
+        return self._voices_ready.is_set()
+
+    @property
+    def selected_voice_name(self):
+        with self._state_lock:
+            return self._selected_voice["label"] if self._selected_voice else ""
+
+    @property
+    def has_vietnamese_voice(self):
+        with self._state_lock:
+            return any(
+                self._voice_matches_vietnamese(voice)
+                for voice in self._voices
+            )
+
+    @property
+    def voice_rate(self):
+        with self._state_lock:
+            return self._voice_rate
+
+    def get_voice_options(self):
+        with self._state_lock:
+            return copy.deepcopy(self._voices)
+
+    def set_voice(self, label):
+        with self._state_lock:
+            selected = next(
+                (voice for voice in self._voices if voice["label"] == label),
+                None,
+            )
+            if selected is None:
+                raise ValueError(f"Không tìm thấy giọng đọc: {label}")
+            self._selected_voice = selected
+
+    def set_rate(self, rate):
+        if type(rate) is not int or not 140 <= rate <= 220:
+            raise ValueError("Tốc độ đọc phải là số nguyên từ 140 đến 220.")
+        with self._state_lock:
+            self._voice_rate = rate
+
+    def speak(self, text, force=False):
+        if not self.enabled and not force:
             return
         with self._queue_lock:
             if not self._closed:
                 self._speech_queue.put(text)
 
+    @staticmethod
+    def _voice_matches_vietnamese(voice):
+        searchable = " ".join(
+            (voice["name"], voice["voice_id"], voice["language"])
+        )
+        return (
+            "vietnam" in searchable.lower()
+            or "vi-vn" in searchable.lower()
+            or re.search(r"\ban\b", voice["name"], re.IGNORECASE) is not None
+        )
+
+    @staticmethod
+    def _run_powershell(script, timeout=30):
+        script = (
+            "[Console]::OutputEncoding = New-Object "
+            "System.Text.UTF8Encoding($false)\n" + script
+        )
+        encoded_script = base64.b64encode(
+            script.encode("utf-16le")
+        ).decode("ascii")
+        result = subprocess.run(
+            [
+                "powershell.exe", "-NoProfile", "-NonInteractive",
+                "-EncodedCommand", encoded_script,
+            ],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode:
+            raise RuntimeError(
+                result.stderr.strip() or "PowerShell không thực thi được."
+            )
+        return result.stdout.strip()
+
+    @staticmethod
+    def _sapi_voice_options(engine):
+        options = []
+        for voice in engine.getProperty("voices") or []:
+            name = str(getattr(voice, "name", "") or "")
+            voice_id = str(getattr(voice, "id", "") or name)
+            languages = getattr(voice, "languages", []) or []
+            language_tags = []
+            for language in languages:
+                if isinstance(language, bytes):
+                    language = language.decode("utf-8", errors="ignore")
+                language_tags.append(str(language).strip("\x05"))
+            options.append({
+                "label": f"{name} — SAPI5",
+                "name": name,
+                "voice_id": voice_id,
+                "backend": "SAPI5",
+                "language": ", ".join(language_tags),
+            })
+        return options
+
+    @classmethod
+    def _onecore_voice_options(cls):
+        script = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$voiceType = [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows, ContentType=WindowsRuntime]
+$voices = @($voiceType::AllVoices | ForEach-Object {
+    [PSCustomObject]@{
+        name = [string]$_.DisplayName
+        id = [string]$_.Id
+        language = [string]$_.Language
+    }
+})
+ConvertTo-Json -InputObject $voices -Compress
+"""
+        output = cls._run_powershell(script)
+        records = json.loads(output) if output else []
+        if isinstance(records, dict):
+            records = [records]
+        if not isinstance(records, list):
+            raise RuntimeError("OneCore trả về danh sách giọng đọc không hợp lệ.")
+        options = []
+        for record in records:
+            if not isinstance(record, dict) or not all(
+                key in record for key in ("name", "id")
+            ):
+                continue
+            options.append({
+                "label": f"{record['name']} — Windows OneCore",
+                "name": record["name"],
+                "voice_id": record["id"],
+                "backend": "Windows OneCore",
+                "language": record.get("language", ""),
+            })
+        return options
+
+    def _publish_voice_options(self, voices, errors):
+        with self._state_lock:
+            self._voices = voices
+            selected = next(
+                (
+                    voice for voice in voices
+                    if voice["label"] == self._requested_voice_name
+                ),
+                None,
+            )
+            if selected is None:
+                selected = next(
+                    (
+                        voice for voice in voices
+                        if self._voice_matches_vietnamese(voice)
+                    ),
+                    None,
+                )
+            self._selected_voice = selected or (voices[0] if voices else None)
+            self.discovery_error = "; ".join(errors)
+
+    def _speak_onecore(self, voice_id, text, rate):
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as audio_file:
+            audio_path = Path(audio_file.name)
+
+        payload = base64.b64encode(
+            json.dumps({
+                "voice_id": voice_id,
+                "text": text,
+                "rate": rate,
+                "path": str(audio_path),
+            }, ensure_ascii=False).encode("utf-8")
+        ).decode("ascii")
+        script = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$payloadText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('_PAYLOAD_B64_'))
+$payload = $payloadText | ConvertFrom-Json
+$voiceType = [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows, ContentType=WindowsRuntime]
+$streamType = [Windows.Media.SpeechSynthesis.SpeechSynthesisStream, Windows, ContentType=WindowsRuntime]
+$synth = [Activator]::CreateInstance($voiceType)
+try {
+    $voice = $voiceType::AllVoices | Where-Object { $_.Id -eq $payload.voice_id } | Select-Object -First 1
+    if (-not $voice) { throw "OneCore voice was not found: $($payload.voice_id)" }
+    $synth.Voice = $voice
+    $synth.Options.SpeakingRate = [Math]::Max(0.5, [Math]::Min(2.0, [double]$payload.rate / 185.0))
+    $operation = $synth.SynthesizeTextToStreamAsync([string]$payload.text)
+    $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() |
+        Where-Object {
+            $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and
+            $_.GetParameters().Count -eq 1 -and
+            $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+        } | Select-Object -First 1
+    if (-not $asTask) { throw 'WinRT asynchronous bridge was not found.' }
+    $task = $asTask.MakeGenericMethod($streamType).Invoke($null, [object[]]@($operation))
+    $speechStream = $task.GetAwaiter().GetResult()
+    $managedStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStream($speechStream)
+    $file = [System.IO.File]::Create([string]$payload.path)
+    try { $managedStream.CopyTo($file) }
+    finally {
+        $file.Dispose()
+        $managedStream.Dispose()
+    }
+}
+finally { $synth.Dispose() }
+"""
+        script = script.replace("_PAYLOAD_B64_", payload)
+        try:
+            self._run_powershell(script)
+            if not audio_path.exists() or audio_path.stat().st_size == 0:
+                raise RuntimeError("OneCore không tạo được tệp âm thanh.")
+            winsound.PlaySound(str(audio_path), winsound.SND_FILENAME)
+        finally:
+            try:
+                audio_path.unlink()
+            except FileNotFoundError:
+                pass
+
     def _run_speech(self):
         engine = None
+        errors = []
+        voices = []
+        try:
+            engine = pyttsx3.init()
+            voices.extend(self._sapi_voice_options(engine))
+        except Exception as error:
+            errors.append(f"SAPI5: {error}")
+            logging.exception("Could not initialize SAPI5 voice discovery")
+
+        if not any(self._voice_matches_vietnamese(voice) for voice in voices):
+            try:
+                voices.extend(self._onecore_voice_options())
+            except (
+                OSError, RuntimeError, subprocess.SubprocessError,
+                json.JSONDecodeError,
+            ) as error:
+                errors.append(f"Windows OneCore: {error}")
+                logging.exception("Could not discover Windows OneCore voices")
+
+        self._publish_voice_options(voices, errors)
+        self._voices_ready.set()
+
         while True:
             text = self._speech_queue.get()
             try:
                 if text is None:
                     return
-                if engine is None:
-                    engine = pyttsx3.init()
-                    engine.setProperty("rate", 185)
-                engine.say(text)
-                engine.runAndWait()
+                with self._state_lock:
+                    voice = copy.deepcopy(self._selected_voice)
+                    rate = self._voice_rate
+                if voice is None:
+                    logging.error("No available offline speech voice is selected")
+                elif voice["backend"] == "Windows OneCore":
+                    self._speak_onecore(voice["voice_id"], text, rate)
+                elif engine is not None:
+                    engine.setProperty("voice", voice["voice_id"])
+                    engine.setProperty("rate", rate)
+                    engine.say(text)
+                    engine.runAndWait()
+                else:
+                    raise RuntimeError("SAPI5 speech engine is unavailable.")
             except Exception:
                 logging.exception("Voice engine failed while speaking")
-                engine = None
             finally:
                 self._speech_queue.task_done()
 
@@ -513,7 +796,7 @@ class TacticalOverlay:
         self.hotkeys = load_hotkey_config()
         self.win = tk.Toplevel(master)
         position_name = strategy_name.split(" (", 1)[0]
-        self.win.title(f"AoE2 HUD v1.4 | {map_name} | {position_name} | {civ_name}")
+        self.win.title(f"AoE2 HUD v1.5 | {map_name} | {position_name} | {civ_name}")
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
         self.win.attributes("-alpha", 0.88)
@@ -1019,9 +1302,11 @@ class TacticalOverlay:
 
     def save_hud_position(self):
         position = [self.win.winfo_x(), self.win.winfo_y()]
-        self.hotkeys["hud_pos"] = position
         try:
-            save_hotkey_config(self.hotkeys)
+            config = load_hotkey_config()
+            config["hud_pos"] = position
+            save_hotkey_config(config)
+            self.hotkeys = config
         except (OSError, ValueError) as error:
             logging.exception("Could not save HUD position")
             messagebox.showerror(
@@ -1320,8 +1605,8 @@ class HotkeyDialog:
 class LauncherApp:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("AoE2:DE Tactical Companion v1.4")
-        self.root.geometry("520x760")
+        self.root.title("AoE2:DE Tactical Companion v1.5")
+        self.root.geometry("520x860")
         self.root.configure(bg="#181b20")
         self.root.resizable(False, False)
 
@@ -1332,15 +1617,20 @@ class LauncherApp:
             self.root.destroy()
             raise
 
-        self.voice = VoiceEngine()
+        self.voice = VoiceEngine(
+            self.hotkeys["voice_name"], self.hotkeys["voice_rate"]
+        )
         self.hud = None
         self.hotkey_dialog = None
         self.closing = False
+        self._voice_discovery_applied = False
+        self._voice_save_after = None
         self._build_launcher()
+        self.root.after(100, self._poll_voice_discovery)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
     def _build_launcher(self):
-        tk.Label(self.root, text="AOE2:DE TACTICAL COMPANION v1.4", font=("Segoe UI", 12, "bold"), fg="#ffd54f", bg="#181b20").pack(pady=(15, 4))
+        tk.Label(self.root, text="AOE2:DE TACTICAL COMPANION v1.5", font=("Segoe UI", 12, "bold"), fg="#ffd54f", bg="#181b20").pack(pady=(15, 4))
         tk.Label(self.root, text="Lý thuyết chuẩn • Theo dõi phím thực tế • Công nghệ Văn minh", font=("Segoe UI", 8), fg="#90a4ae", bg="#181b20").pack(pady=(0, 14))
 
         frame = tk.Frame(self.root, bg="#181b20", padx=25)
@@ -1367,6 +1657,37 @@ class LauncherApp:
         )
         self.cb_enemy.set("Không xác định")
         self.cb_enemy.pack(fill="x", pady=(3, 8))
+
+        tk.Label(frame, text="5. Chọn Giọng đọc:", font=("Segoe UI", 9, "bold"), fg="#ffffff", bg="#181b20", anchor="w").pack(fill="x")
+        self.cb_voice = ttk.Combobox(frame, values=(), state="readonly")
+        self.cb_voice.pack(fill="x", pady=(3, 5))
+
+        voice_controls = tk.Frame(frame, bg="#181b20")
+        voice_controls.pack(fill="x", pady=(0, 3))
+        self.voice_rate_var = tk.IntVar(value=self.hotkeys["voice_rate"])
+        self.voice_rate_scale = tk.Scale(
+            voice_controls, from_=140, to=220, resolution=1,
+            orient="horizontal", variable=self.voice_rate_var,
+            command=self._on_voice_rate_changed, showvalue=True,
+            label="Tốc độ đọc", font=("Segoe UI", 8), fg="#ffffff",
+            bg="#181b20", highlightthickness=0, length=280,
+        )
+        self.voice_rate_scale.pack(side="left", fill="x", expand=True)
+        self.btn_voice_test = tk.Button(
+            voice_controls, text="🔊 Nghe thử", command=self._preview_voice,
+            font=("Segoe UI", 8, "bold"), fg="#ffffff", bg="#37474f",
+            activebackground="#455a64", relief="flat", padx=8,
+            cursor="hand2", state="disabled"
+        )
+        self.btn_voice_test.pack(side="right", padx=(8, 0), pady=(16, 0))
+        self.voice_status_var = tk.StringVar(
+            value="Đang quét giọng đọc SAPI5 và Windows OneCore..."
+        )
+        tk.Label(
+            frame, textvariable=self.voice_status_var,
+            font=("Segoe UI", 8), fg="#90a4ae", bg="#181b20",
+            anchor="w", wraplength=460, justify="left"
+        ).pack(fill="x", pady=(0, 5))
 
         self.var_voice = tk.BooleanVar(value=True)
         tk.Checkbutton(
@@ -1395,6 +1716,7 @@ class LauncherApp:
         preview_scrollbar.pack(side="right", fill="y")
         for combobox in (self.cb_map, self.cb_pos, self.cb_civ, self.cb_enemy):
             combobox.bind("<<ComboboxSelected>>", self._on_selection_changed)
+        self.cb_voice.bind("<<ComboboxSelected>>", self._on_voice_selected)
         self._refresh_plan_preview()
 
         btn_hotkeys = tk.Button(
@@ -1433,6 +1755,83 @@ class LauncherApp:
         self.preview_text.delete("1.0", "end")
         self.preview_text.insert("1.0", text)
         self.preview_text.configure(state="disabled")
+
+    def _poll_voice_discovery(self):
+        if self._voice_discovery_applied or not self.root.winfo_exists():
+            return
+        if not self.voice.voices_ready:
+            self.root.after(100, self._poll_voice_discovery)
+            return
+
+        voices = self.voice.get_voice_options()
+        labels = [voice["label"] for voice in voices]
+        self.cb_voice.configure(values=labels)
+        selected = self.voice.selected_voice_name
+        if selected:
+            self.cb_voice.set(selected)
+        self.btn_voice_test.configure(
+            state="normal" if voices else "disabled"
+        )
+        if voices:
+            status = f"Đã tìm thấy {len(voices)} giọng đọc ngoại tuyến."
+            if not self.voice.has_vietnamese_voice:
+                status += " Chưa có giọng Vietnam/vi-VN/An; đang dùng giọng mặc định."
+        else:
+            status = "Không tìm thấy giọng đọc ngoại tuyến khả dụng."
+        if self.voice.discovery_error:
+            status += f" {self.voice.discovery_error}"
+        self.voice_status_var.set(status)
+        self._voice_discovery_applied = True
+
+    def _on_voice_selected(self, event):
+        if event.widget is not self.cb_voice:
+            return
+        try:
+            self.voice.set_voice(self.cb_voice.get())
+            self._persist_voice_preferences(self.voice.selected_voice_name)
+        except (OSError, ValueError) as error:
+            messagebox.showerror(
+                "Không thể chọn giọng đọc", str(error), parent=self.root
+            )
+
+    def _on_voice_rate_changed(self, value):
+        rate = int(float(value))
+        self.voice.set_rate(rate)
+        if self._voice_save_after is not None:
+            self.root.after_cancel(self._voice_save_after)
+        self._voice_save_after = self.root.after(
+            400, self._persist_voice_preferences
+        )
+
+    def _persist_voice_preferences(self, voice_name=None):
+        self._voice_save_after = None
+        try:
+            config = load_hotkey_config()
+            if voice_name is not None:
+                config["voice_name"] = voice_name
+            config["voice_rate"] = self.voice.voice_rate
+            save_hotkey_config(config)
+            self.hotkeys = config
+        except (OSError, ValueError) as error:
+            messagebox.showerror(
+                "Không lưu được giọng đọc", str(error), parent=self.root
+            )
+
+    def _preview_voice(self):
+        if not self.voice.voices_ready:
+            self.voice_status_var.set("Đang quét các giọng đọc...")
+            return
+        if not self.voice.selected_voice_name:
+            messagebox.showwarning(
+                "Không có giọng đọc",
+                "Không tìm thấy giọng đọc ngoại tuyến trên máy này.",
+                parent=self.root,
+            )
+            return
+        self.voice.speak(
+            "Chào bạn, trợ lý chiến thuật AoE2 đã sẵn sàng!",
+            force=True,
+        )
 
     def open_hotkey_dialog(self):
         if self.hotkey_dialog and self.hotkey_dialog.window.winfo_exists():
@@ -1479,6 +1878,10 @@ class LauncherApp:
 
     def close(self):
         self.closing = True
+        if self._voice_save_after is not None:
+            self.root.after_cancel(self._voice_save_after)
+            self._voice_save_after = None
+            self._persist_voice_preferences()
         if self.hud and self.hud.win.winfo_exists():
             self.hud.close()
         if self.hotkey_dialog and self.hotkey_dialog.window.winfo_exists():
