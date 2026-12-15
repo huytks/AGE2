@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import List, Optional, TypedDict, cast
 import tkinter as tk
 from tkinter import messagebox, ttk
 import winsound
@@ -49,6 +50,38 @@ DEFAULT_HOTKEYS = {
     "hud_reset_timer": "ctrl+f9",
     "call_help": "alt+f",
 }
+
+
+class HotkeyConfig(TypedDict):
+    tc_train_primary: str
+    tc_train_secondary: str
+    tc_queue_villager: str
+    economy_prefix: str
+    economy_house: str
+    economy_lumber_camp: str
+    economy_mill: str
+    economy_farm: str
+    economy_mining_camp: str
+    economy_dock: str
+    economy_palisade_wall: str
+    military_prefix: str
+    military_barracks: str
+    military_archery_range: str
+    military_stable: str
+    military_siege_workshop: str
+    select_barracks: str
+    select_archery_range: str
+    select_stable: str
+    select_siege_workshop: str
+    select_blacksmith: str
+    hud_compact: str
+    hud_lock: str
+    hud_cycle_tip: str
+    hud_timer: str
+    hud_reset_timer: str
+    call_help: str
+    hud_pos: Optional[List[int]]
+
 
 HOTKEY_FIELD_GROUPS = (
     ("Quản lý Nhà chính", (
@@ -114,6 +147,22 @@ CONFIG_DIRECTORY = (
 CONFIG_PATH = CONFIG_DIRECTORY / "config.json"
 
 
+def _validate_hud_position(position: object) -> Optional[List[int]]:
+    if position is None:
+        return None
+    if (
+        not isinstance(position, (list, tuple))
+        or len(position) != 2
+        or any(type(coordinate) is not int for coordinate in position)
+    ):
+        raise ValueError("hud_pos phải là null hoặc cặp tọa độ số nguyên [x, y].")
+    return list(position)
+
+
+def _position_geometry(x: int, y: int) -> str:
+    return f"{x:+d}{y:+d}"
+
+
 def _validate_hotkey_binding(name, binding):
     if not isinstance(binding, str) or not binding.strip():
         raise ValueError(f"Phím tắt '{name}' phải là chuỗi không rỗng.")
@@ -142,12 +191,13 @@ def _validate_hotkey_binding(name, binding):
     return binding
 
 
-def validate_hotkey_config(config):
+def validate_hotkey_config(config: object) -> HotkeyConfig:
     if not isinstance(config, dict):
         raise ValueError("config.json phải chứa một đối tượng JSON.")
 
-    missing = set(DEFAULT_HOTKEYS) - set(config)
-    extra = set(config) - set(DEFAULT_HOTKEYS)
+    config_keys = set(DEFAULT_HOTKEYS) | {"hud_pos"}
+    missing = config_keys - set(config)
+    extra = set(config) - config_keys
     if missing or extra:
         raise ValueError(
             f"config.json thiếu khóa {sorted(missing)} hoặc có khóa lạ {sorted(extra)}."
@@ -187,10 +237,13 @@ def validate_hotkey_config(config):
     sequence_values = [validated[field] for field in SEQUENCE_HOTKEYS]
     if set(exclusive_values) & set(sequence_values):
         raise ValueError("Phím tắt độc lập không được trùng với phím trong chuỗi xây dựng.")
-    return validated
+    return cast(
+        HotkeyConfig,
+        {**validated, "hud_pos": _validate_hud_position(config["hud_pos"])},
+    )
 
 
-def save_hotkey_config(config, path=CONFIG_PATH):
+def save_hotkey_config(config: object, path=CONFIG_PATH) -> None:
     validated = validate_hotkey_config(config)
     Path(path).write_text(
         json.dumps(validated, ensure_ascii=False, indent=2) + "\n",
@@ -198,14 +251,16 @@ def save_hotkey_config(config, path=CONFIG_PATH):
     )
 
 
-def load_hotkey_config(path=CONFIG_PATH):
+def load_hotkey_config(path=CONFIG_PATH) -> HotkeyConfig:
     path = Path(path)
     if not path.exists():
-        defaults = copy.deepcopy(DEFAULT_HOTKEYS)
+        defaults = {**DEFAULT_HOTKEYS, "hud_pos": None}
         save_hotkey_config(defaults, path)
-        return defaults
+        return validate_hotkey_config(defaults)
 
     config = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(config, dict):
+        config.setdefault("hud_pos", None)
     return validate_hotkey_config(config)
 
 
@@ -338,6 +393,65 @@ MAP_STRATEGIES = {
     },
 }
 
+ENEMY_COUNTERS = {
+    "Franks": "Halberdier + Monk khắc Knight",
+    "Britons (Anh)": "Skirmisher + Ram áp sát Longbow",
+    "Mongols (Mông Cổ)": "Halberdier + Skirmisher vs Mangudai",
+    "Khmer": "Arbalester/Monk; Halberdier vs voi",
+    "Tây Ban Nha (Spanish)": "Skirmisher + Camel vs Conquistador",
+    "Romans (La Mã)": "Hand Cannoneer + Siege vs Legionary",
+    "Bohemians": "Kỵ binh + Bombard Cannon vs Hussite Wagon",
+    "Burgundians": "Halberdier + Monk vs Cavalier",
+    "Không xác định": "Pikeman vs cavalry; Skirmisher vs archer",
+}
+
+
+def build_strategy_timeline(map_name, strategy_name, civ_name):
+    map_strategy = MAP_STRATEGIES[map_name]
+    steps = list(map_strategy["common"])
+    steps.extend(map_strategy.get(strategy_name, []))
+
+    if civ_name.startswith("Franks"):
+        steps.append((
+            610,
+            "Đầu Đời 2: Nâng Rìu gỗ (Double-Bit Axe) trước khi đóng nhiều ruộng.",
+            "Đầu đời hai, nâng rìu gỗ trước khi đóng nhiều ruộng.",
+        ))
+    else:
+        steps.append((
+            610,
+            "Đầu Đời 2: Nâng Rìu gỗ + Cổ ngựa (Horse Collar) trước khi đóng nhiều ruộng.",
+            "Đầu đời hai, nâng rìu gỗ và cổ ngựa trước khi đóng nhiều ruộng.",
+        ))
+    steps.extend((
+        (
+            870,
+            "Khoảng phút 14-15: Nâng Xe cút kít (Wheelbarrow).",
+            "Khoảng phút mười bốn đến mười lăm, nâng xe cút kít.",
+        ),
+        (
+            960,
+            "Đầu Đời 3: Nâng Cưa gỗ (Bow Saw) + Cày nặng (Heavy Plow).",
+            "Đầu đời ba, nâng cưa gỗ và cày nặng.",
+        ),
+    ))
+    return sorted(steps, key=lambda step: step[0])
+
+
+def build_plan_preview(map_name, strategy_name, civ_name):
+    steps = [
+        (game_sec, text)
+        for game_sec, text, _ in build_strategy_timeline(
+            map_name, strategy_name, civ_name
+        )
+    ]
+    steps.extend(
+        (game_sec, text)
+        for game_sec, text, _ in CIV_PROFILES[civ_name]["special_alerts"]
+    )
+    return sorted(steps, key=lambda step: step[0])
+
+
 # 3. KỊCH BẢN PHÒNG THỦ & TÀN CUỘC (BẤM F8 ĐỂ LẬT NHANH)
 DEFENSE_SCENARIOS = [
     "Kịch bản phòng thủ: Bình thường — Bấm Tab->Shift+Q giữ nhịp dân.",
@@ -392,20 +506,25 @@ class VoiceEngine:
 
 
 class TacticalOverlay:
-    def __init__(self, master, strategy_name, civ_name, voice_engine, map_name="Đấu trường (Arena)"):
+    def __init__(
+        self, master, strategy_name, civ_name, voice_engine,
+        map_name="Đấu trường (Arena)", enemy_civ="Không xác định"
+    ):
         self.hotkeys = load_hotkey_config()
         self.win = tk.Toplevel(master)
         position_name = strategy_name.split(" (", 1)[0]
-        self.win.title(f"AoE2 HUD v1.3.1 | {map_name} | {position_name} | {civ_name}")
+        self.win.title(f"AoE2 HUD v1.4 | {map_name} | {position_name} | {civ_name}")
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
         self.win.attributes("-alpha", 0.88)
         self.win.configure(bg="#121417")
-        self.win.geometry("+15+85")
+        x, y = self.hotkeys["hud_pos"] or (15, 85)
+        self.win.geometry(_position_geometry(x, y))
 
         self.strategy_name = strategy_name
         self.civ_name = civ_name
         self.map_name = map_name
+        self.enemy_civ = enemy_civ
         self.voice = voice_engine
         self._key_hook_handle = None
         self._hotkey_handles = []
@@ -475,7 +594,7 @@ class TacticalOverlay:
         if not self.locked:
             x = self.win.winfo_x() + (event.x - self._drag_x)
             y = self.win.winfo_y() + (event.y - self._drag_y)
-            self.win.geometry(f"+{x}+{y}")
+            self.win.geometry(_position_geometry(x, y))
 
     def _build_ui(self):
         self.header = tk.Frame(self.win, bg="#1e2229", pady=2, padx=6)
@@ -519,6 +638,14 @@ class TacticalOverlay:
 
         self.detail_frame = tk.Frame(self.win, bg="#121417")
         self.detail_frame.pack(fill="x")
+
+        self.lbl_counter = tk.Label(
+            self.detail_frame,
+            text=self._counter_text(),
+            font=("Segoe UI", 8, "bold"), fg="#ffcc80", bg="#161b22",
+            anchor="w", padx=6, pady=2, wraplength=430, justify="left"
+        )
+        self.lbl_counter.pack(fill="x")
 
         # Gợi ý công nghệ chuyên biệt của Văn minh
         self.lbl_civ = tk.Label(
@@ -588,6 +715,14 @@ class TacticalOverlay:
             f"{self.hotkeys['tc_train_primary'].upper()} -> "
             f"{self.hotkeys['tc_queue_villager'].upper()}"
         )
+
+    def _counter_text(self):
+        enemy_name = self.enemy_civ.split(" (", 1)[0]
+        return f"Khắc chế {enemy_name}: {ENEMY_COUNTERS[self.enemy_civ]}"
+
+    def set_enemy_civ(self, enemy_civ):
+        self.enemy_civ = enemy_civ
+        self.lbl_counter.config(text=self._counter_text())
 
     def _matches_hotkey(self, binding, name):
         parts = binding.split("+")
@@ -819,8 +954,9 @@ class TacticalOverlay:
         )
 
     def _strategy_steps(self):
-        map_strategy = MAP_STRATEGIES[self.map_name]
-        return map_strategy["common"] + map_strategy.get(self.strategy_name, [])
+        return build_strategy_timeline(
+            self.map_name, self.strategy_name, self.civ_name
+        )
 
     def _register_hooks(self):
         self._key_hook_handle = keyboard.hook(self._on_key_event)
@@ -881,6 +1017,23 @@ class TacticalOverlay:
     def stop_listeners(self):
         self.suspend_input_tracking()
 
+    def save_hud_position(self):
+        position = [self.win.winfo_x(), self.win.winfo_y()]
+        self.hotkeys["hud_pos"] = position
+        try:
+            save_hotkey_config(self.hotkeys)
+        except (OSError, ValueError) as error:
+            logging.exception("Could not save HUD position")
+            messagebox.showerror(
+                "Không lưu được vị trí HUD", str(error), parent=self.win
+            )
+
+    def close(self):
+        if self.win.winfo_exists():
+            self.save_hud_position()
+            self.stop_listeners()
+            self.win.destroy()
+
     def toggle_compact(self):
         self.win.after(0, self._toggle_compact_ui)
 
@@ -898,6 +1051,8 @@ class TacticalOverlay:
         self.locked = not self.locked
         self.set_click_through(self.locked)
         self.lbl_lock.config(text="🔒" if self.locked else "✋ KÉO", fg="#90a4ae" if self.locked else "#00e5ff")
+        if self.locked:
+            self.save_hud_position()
 
     def toggle_timer(self):
         self.win.after(0, self._toggle_timer_ui)
@@ -1165,8 +1320,8 @@ class HotkeyDialog:
 class LauncherApp:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("AoE2:DE Tactical Companion v1.3.1")
-        self.root.geometry("430x410")
+        self.root.title("AoE2:DE Tactical Companion v1.4")
+        self.root.geometry("520x760")
         self.root.configure(bg="#181b20")
         self.root.resizable(False, False)
 
@@ -1185,7 +1340,7 @@ class LauncherApp:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
     def _build_launcher(self):
-        tk.Label(self.root, text="AOE2:DE TACTICAL COMPANION v1.3.1", font=("Segoe UI", 12, "bold"), fg="#ffd54f", bg="#181b20").pack(pady=(15, 4))
+        tk.Label(self.root, text="AOE2:DE TACTICAL COMPANION v1.4", font=("Segoe UI", 12, "bold"), fg="#ffd54f", bg="#181b20").pack(pady=(15, 4))
         tk.Label(self.root, text="Lý thuyết chuẩn • Theo dõi phím thực tế • Công nghệ Văn minh", font=("Segoe UI", 8), fg="#90a4ae", bg="#181b20").pack(pady=(0, 14))
 
         frame = tk.Frame(self.root, bg="#181b20", padx=25)
@@ -1206,13 +1361,41 @@ class LauncherApp:
         self.cb_civ.current(0)
         self.cb_civ.pack(fill="x", pady=(3, 10))
 
+        tk.Label(frame, text="4. Quân địch cùng cánh:", font=("Segoe UI", 9, "bold"), fg="#ffffff", bg="#181b20", anchor="w").pack(fill="x")
+        self.cb_enemy = ttk.Combobox(
+            frame, values=list(ENEMY_COUNTERS.keys()), state="readonly"
+        )
+        self.cb_enemy.set("Không xác định")
+        self.cb_enemy.pack(fill="x", pady=(3, 8))
+
         self.var_voice = tk.BooleanVar(value=True)
         tk.Checkbutton(
             frame, text="Bật Trợ lý Giọng nói nhắc việc & công nghệ văn minh", variable=self.var_voice,
             font=("Segoe UI", 9), fg="#81c784", bg="#181b20", selectcolor="#263238",
             activebackground="#181b20", activeforeground="#81c784",
             command=lambda: setattr(self.voice, "enabled", self.var_voice.get())
-        ).pack(anchor="w", pady=(0, 14))
+        ).pack(anchor="w", pady=(0, 8))
+
+        preview_frame = tk.LabelFrame(
+            self.root, text="Xem trước giáo án (mm:ss - nội dung)",
+            font=("Segoe UI", 9, "bold"), fg="#ffd54f", bg="#181b20",
+            padx=6, pady=6
+        )
+        preview_frame.pack(fill="both", expand=True, padx=25, pady=(0, 8))
+        self.preview_text = tk.Text(
+            preview_frame, height=12, wrap="word", state="disabled",
+            font=("Segoe UI", 8), bg="#121417", fg="#eceff1",
+            insertbackground="#ffffff", relief="flat"
+        )
+        preview_scrollbar = ttk.Scrollbar(
+            preview_frame, orient="vertical", command=self.preview_text.yview
+        )
+        self.preview_text.configure(yscrollcommand=preview_scrollbar.set)
+        self.preview_text.pack(side="left", fill="both", expand=True)
+        preview_scrollbar.pack(side="right", fill="y")
+        for combobox in (self.cb_map, self.cb_pos, self.cb_civ, self.cb_enemy):
+            combobox.bind("<<ComboboxSelected>>", self._on_selection_changed)
+        self._refresh_plan_preview()
 
         btn_hotkeys = tk.Button(
             self.root, text="⚙ Cài đặt phím tắt", font=("Segoe UI", 9, "bold"),
@@ -1229,9 +1412,36 @@ class LauncherApp:
         )
         btn_launch.pack(fill="x", padx=25)
 
+    def _on_selection_changed(self, event):
+        self._refresh_plan_preview()
+        if (
+            event.widget is self.cb_enemy
+            and self.hud
+            and self.hud.win.winfo_exists()
+        ):
+            self.hud.set_enemy_civ(self.cb_enemy.get())
+
+    def _refresh_plan_preview(self):
+        steps = build_plan_preview(
+            self.cb_map.get(), self.cb_pos.get(), self.cb_civ.get()
+        )
+        text = "\n".join(
+            f"{game_sec // 60:02d}:{game_sec % 60:02d} - {description}"
+            for game_sec, description in steps
+        )
+        self.preview_text.configure(state="normal")
+        self.preview_text.delete("1.0", "end")
+        self.preview_text.insert("1.0", text)
+        self.preview_text.configure(state="disabled")
+
     def open_hotkey_dialog(self):
         if self.hotkey_dialog and self.hotkey_dialog.window.winfo_exists():
             self.hotkey_dialog.window.lift()
+            return
+        try:
+            self.hotkeys = load_hotkey_config()
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Lỗi config.json", str(error), parent=self.root)
             return
         if self.hud and self.hud.win.winfo_exists():
             self.hud.suspend_input_tracking()
@@ -1254,12 +1464,12 @@ class LauncherApp:
 
     def launch_hud(self):
         if self.hud and self.hud.win.winfo_exists():
-            self.hud.stop_listeners()
-            self.hud.win.destroy()
+            self.hud.close()
         self.hud = None
         try:
             self.hud = TacticalOverlay(
-                self.root, self.cb_pos.get(), self.cb_civ.get(), self.voice, self.cb_map.get()
+                self.root, self.cb_pos.get(), self.cb_civ.get(), self.voice,
+                self.cb_map.get(), self.cb_enemy.get()
             )
         except (OSError, ValueError) as error:
             messagebox.showerror("Lỗi config.json", str(error), parent=self.root)
@@ -1270,7 +1480,7 @@ class LauncherApp:
     def close(self):
         self.closing = True
         if self.hud and self.hud.win.winfo_exists():
-            self.hud.stop_listeners()
+            self.hud.close()
         if self.hotkey_dialog and self.hotkey_dialog.window.winfo_exists():
             self.hotkey_dialog.close()
         self.voice.close()

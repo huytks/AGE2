@@ -39,3 +39,11 @@
 - Bo sung kiem tra modifier bang `keyboard.is_pressed` ket hop trang thai hook.
 - Chuyen phat am sang mot worker va `queue.Queue` de doc thong bao noi tiep nhau.
 - Giu nguyen tinh nang v1.3 va nguyen tac Anti-Cheat.
+
+## v1.4
+
+- Them `hud_pos` vao `config.json`, tu dong tuong thich config v1.3.1 cu va luu vi tri khi khoa/ dong HUD.
+- Them khung xem truoc timeline cuon theo ban do, vi tri, van minh; danh sach dung chung timeline cua HUD.
+- Them nhac Riu go + Co ngua dau Doi 2 (bo qua Co ngua voi Franks), Xe cut kit phut 14-15, va Cua go + Cay nang dau Doi 3.
+- Them combobox quan dich cung canh va dong goi y khac che tren HUD; dong nay an khi F6 thu gon.
+- Cap nhat `PROJECT_SPEC.md` len v1.4; giu nguyen phim F6-F9/Ctrl+F9 va nguyen tac Anti-Cheat.
