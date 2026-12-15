@@ -1,8 +1,13 @@
+import copy
 import ctypes
+import json
+import re
+import sys
 import threading
 import time
+from pathlib import Path
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 import winsound
 import keyboard
 import pyttsx3
@@ -12,6 +17,195 @@ WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
 GAME_SPEED = 1.7
 
+DEFAULT_HOTKEYS = {
+    "tc_train_primary": "tab",
+    "tc_train_secondary": "h",
+    "tc_queue_villager": "shift+q",
+    "economy_prefix": "q",
+    "economy_house": "q",
+    "economy_lumber_camp": "e",
+    "economy_mill": "w",
+    "economy_farm": "a",
+    "economy_mining_camp": "r",
+    "economy_dock": "s",
+    "economy_palisade_wall": "z",
+    "military_prefix": "w",
+    "military_barracks": "q",
+    "military_archery_range": "w",
+    "military_stable": "e",
+    "military_siege_workshop": "r",
+    "select_barracks": "ctrl+a",
+    "select_archery_range": "ctrl+s",
+    "select_stable": "ctrl+d",
+    "select_siege_workshop": "ctrl+f",
+    "select_blacksmith": "ctrl+b",
+    "hud_compact": "f6",
+    "hud_lock": "f7",
+    "hud_cycle_tip": "f8",
+    "hud_timer": "f9",
+    "hud_reset_timer": "ctrl+f9",
+    "call_help": "alt+f",
+}
+
+HOTKEY_FIELD_GROUPS = (
+    ("Quản lý Nhà chính", (
+        ("tc_train_primary", "Bơm dân — phím chính"),
+        ("tc_train_secondary", "Bơm dân — phím phụ"),
+        ("tc_queue_villager", "Xếp hàng dân — tổ hợp phím"),
+    )),
+    ("Xây dựng kinh tế", (
+        ("economy_prefix", "Phím mở menu xây kinh tế"),
+        ("economy_house", "Nhà E — phím thứ hai"),
+        ("economy_lumber_camp", "Nhà gỗ — phím thứ hai"),
+        ("economy_mill", "Mill — phím thứ hai"),
+        ("economy_farm", "Ruộng — phím thứ hai"),
+        ("economy_mining_camp", "Mỏ Vàng/Đá — phím thứ hai"),
+        ("economy_dock", "Bến cảng — phím thứ hai"),
+        ("economy_palisade_wall", "Tường gỗ — phím thứ hai"),
+    )),
+    ("Xây dựng nhà quân", (
+        ("military_prefix", "Phím mở menu xây quân"),
+        ("military_barracks", "Nhà lính — phím thứ hai"),
+        ("military_archery_range", "Nhà cung — phím thứ hai"),
+        ("military_stable", "Chuồng ngựa — phím thứ hai"),
+        ("military_siege_workshop", "Xưởng công thành — phím thứ hai"),
+    )),
+    ("Chọn nhanh nhà quân", (
+        ("select_barracks", "Nhà lính"),
+        ("select_archery_range", "Nhà cung"),
+        ("select_stable", "Chuồng ngựa"),
+        ("select_siege_workshop", "Xưởng công thành"),
+        ("select_blacksmith", "Lò rèn"),
+    )),
+    ("Điều khiển HUD", (
+        ("hud_compact", "Thu gọn / mở rộng"),
+        ("hud_lock", "Khóa / kéo HUD"),
+        ("hud_cycle_tip", "Lật kịch bản phòng thủ"),
+        ("hud_timer", "Chạy / tạm dừng đồng hồ"),
+        ("hud_reset_timer", "Reset đồng hồ"),
+        ("call_help", "Báo giao tranh / kịch bản"),
+    )),
+)
+
+SEQUENCE_HOTKEYS = {
+    "economy_prefix",
+    "economy_house",
+    "economy_lumber_camp",
+    "economy_mill",
+    "economy_farm",
+    "economy_mining_camp",
+    "economy_dock",
+    "economy_palisade_wall",
+    "military_prefix",
+    "military_barracks",
+    "military_archery_range",
+    "military_stable",
+    "military_siege_workshop",
+}
+
+CONFIG_DIRECTORY = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
+CONFIG_PATH = CONFIG_DIRECTORY / "config.json"
+
+
+def _validate_hotkey_binding(name, binding):
+    if not isinstance(binding, str) or not binding.strip():
+        raise ValueError(f"Phím tắt '{name}' phải là chuỗi không rỗng.")
+
+    binding = binding.strip().lower()
+    if "," in binding:
+        raise ValueError(f"'{name}' chỉ hỗ trợ một tổ hợp phím, không hỗ trợ chuỗi tổ hợp.")
+    parts = binding.split("+")
+    modifiers = parts[:-1]
+    key = parts[-1]
+    allowed_modifiers = {"ctrl", "alt", "shift"}
+    if key in allowed_modifiers:
+        raise ValueError(f"'{name}' phải gồm ít nhất một phím không phải modifier.")
+    if len(modifiers) != len(set(modifiers)) or not set(modifiers) <= allowed_modifiers:
+        raise ValueError(f"'{name}' chỉ hỗ trợ các modifier Ctrl, Alt và Shift.")
+    binding = "+".join(sorted(modifiers) + [key])
+    if name in SEQUENCE_HOTKEYS and "+" in binding:
+        raise ValueError(f"'{name}' cần một phím đơn vì là một phần của chuỗi xây dựng.")
+
+    try:
+        parsed = keyboard.parse_hotkey(binding)
+    except (KeyError, ValueError) as error:
+        raise ValueError(f"Phím tắt '{name}' không hợp lệ: {binding}") from error
+    if not parsed:
+        raise ValueError(f"Phím tắt '{name}' không hợp lệ: {binding}")
+    return binding
+
+
+def validate_hotkey_config(config):
+    if not isinstance(config, dict):
+        raise ValueError("config.json phải chứa một đối tượng JSON.")
+
+    missing = set(DEFAULT_HOTKEYS) - set(config)
+    extra = set(config) - set(DEFAULT_HOTKEYS)
+    if missing or extra:
+        raise ValueError(
+            f"config.json thiếu khóa {sorted(missing)} hoặc có khóa lạ {sorted(extra)}."
+        )
+
+    validated = {
+        name: _validate_hotkey_binding(name, config[name])
+        for name in DEFAULT_HOTKEYS
+    }
+
+    for fields, description in (
+        (("economy_house", "economy_lumber_camp", "economy_mill", "economy_farm",
+          "economy_mining_camp", "economy_dock", "economy_palisade_wall"),
+         "Phím xây kinh tế phải khác nhau"),
+        (("military_barracks", "military_archery_range", "military_stable",
+          "military_siege_workshop"),
+         "Phím xây nhà quân phải khác nhau"),
+    ):
+        values = [validated[field] for field in fields]
+        if len(values) != len(set(values)):
+            raise ValueError(f"{description}.")
+
+    if validated["economy_prefix"] == validated["military_prefix"]:
+        raise ValueError("Phím mở menu kinh tế và menu quân phải khác nhau.")
+
+    exclusive_fields = (
+        "tc_train_primary", "tc_train_secondary",
+        "tc_queue_villager",
+        "select_barracks", "select_archery_range", "select_stable",
+        "select_siege_workshop", "select_blacksmith",
+        "hud_compact", "hud_lock", "hud_cycle_tip", "hud_timer",
+        "hud_reset_timer", "call_help",
+    )
+    exclusive_values = [validated[field] for field in exclusive_fields]
+    if len(exclusive_values) != len(set(exclusive_values)):
+        raise ValueError("Các phím tắt độc lập phải khác nhau để tránh xung đột.")
+    sequence_values = [validated[field] for field in SEQUENCE_HOTKEYS]
+    if set(exclusive_values) & set(sequence_values):
+        raise ValueError("Phím tắt độc lập không được trùng với phím trong chuỗi xây dựng.")
+    return validated
+
+
+def save_hotkey_config(config, path=CONFIG_PATH):
+    validated = validate_hotkey_config(config)
+    Path(path).write_text(
+        json.dumps(validated, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def load_hotkey_config(path=CONFIG_PATH):
+    path = Path(path)
+    if not path.exists():
+        defaults = copy.deepcopy(DEFAULT_HOTKEYS)
+        save_hotkey_config(defaults, path)
+        return defaults
+
+    config = json.loads(path.read_text(encoding="utf-8"))
+    return validate_hotkey_config(config)
+
+
 # 1. CƠ SỞ DỮ LIỆU CÔNG NGHỆ & LỢI THẾ CHUYÊN BIỆT VĂN MINH
 CIV_PROFILES = {
     "Tây Ban Nha (Spanish)": {
@@ -19,7 +213,7 @@ CIV_PROFILES = {
         "special_alerts": [
             (600, "Dân 30: Cắt ngay 5 dân đào 650 Đá để dựng Lâu đài đầu Đời 3!", "Cắt năm dân đào sáu trăm năm mươi đá."),
             (720, "Chạm Đời 2: Bấm toàn bộ nâng cấp Lò rèn (tốn 0 Vàng)!", "Nâng cấp lò rèn không tốn vàng ngay."),
-            (1020, "Đời 3: Dựng Lâu đài đẻ Conquistador đi càn bãi vàng địch!", "Dựng lâu đài đẻ Conquistador."),
+            (1020, "Đời 3: Dựng Lâu đài đẻ Conquistador. Conquistador/lính thuốc súng KHÔNG hưởng sát thương hoặc tầm bắn từ Fletching/Bodkin Arrow/Bracer; ưu tiên Giáp cung, Bloodlines, Husbandry và Ballistics.", "Conquistador và lính thuốc súng KHÔNG hưởng sát thương hoặc tầm bắn từ nâng cấp cung. Ưu tiên Giáp cung, Bloodlines, Husbandry và Ballistics."),
             (1800, "Đời 4: Nâng Supremacy ở Lâu đài biến 50 dân thành siêu chiến binh!", "Nâng Supremacy ở lâu đài."),
         ],
     },
@@ -112,9 +306,38 @@ STRATEGIES = {
     ],
 }
 
+MAP_STRATEGIES = {
+    "Đấu trường (Arena)": {
+        "common": [
+            (0, "Arena: Bỏ qua Small Wall và lính Đời 2; tập trung Fast Castle.", "Đấu trường: bỏ qua tường nhỏ và lính đời hai."),
+            (470, "Lên Đời 2: Không cần nâng Loom trước khi bấm lên đời.", "Không cần nâng Loom trước khi lên đời hai."),
+            (740, "Ưu tiên lên Đời 3 để bắt đầu chiến thuật Fast Castle.", "Chuẩn bị lên đời ba và triển khai Fast Castle."),
+        ],
+        "POCKET (Trong cánh - Fast Castle)": [
+            (900, "Đời 3 Arena Pocket: Boom 3-4 TC, giữ nhịp dân hướng tới 125 dân.", "Arena Pocket: boom ba đến bốn nhà chính, lên một trăm hai mươi lăm dân."),
+        ],
+        "FLANK (Ngoài cánh - Thủ & Phản công)": [
+            (900, "Đời 3 Arena Flank: Dựng Chùa gom Di vật hoặc dựng Lâu đài ép cổng địch.", "Arena Flank: lấy di vật bằng Chùa hoặc dựng Lâu đài ép cổng địch."),
+        ],
+    },
+    "Rừng tối tăm (Black Forest)": {
+        "common": [
+            (0, "Black Forest: Cắt dân ra giữa map, dựng tường gỗ khóa các khe rừng.", "Rừng tối: đưa dân ra giữa bản đồ và khóa khe rừng bằng tường gỗ."),
+            (900, "Đời 3: Boom 4 TC, duy trì kinh tế hướng tới 135 dân.", "Đời ba: boom bốn nhà chính, hướng tới một trăm ba mươi lăm dân."),
+            (1680, "Phút 28: Cảnh giác Onager chặt rừng đánh bọc hậu; ưu tiên quân giữ khe hẹp.", "Phút hai mươi tám: đề phòng Onager chặt rừng, giữ quân ở khe hẹp."),
+        ],
+    },
+    "Du mục (Nomad)": {
+        "common": [
+            (0, "Nomad: Dựng TC gần gỗ/vàng; cắt 1 dân ra bờ biển xây Bến cảng và đẻ 4-6 Thuyền cá.", "Du mục: dựng nhà chính gần gỗ vàng, đưa một dân ra biển xây Bến cảng và đẻ bốn đến sáu thuyền cá."),
+            (900, "Lên Đời 3: Dựng Lâu đài thủ nhà, xả quân đặc chủng của Văn minh.", "Đời ba: dựng Lâu đài thủ nhà và sản xuất quân đặc chủng."),
+        ],
+    },
+}
+
 # 3. KỊCH BẢN PHÒNG THỦ & TÀN CUỘC (BẤM F8 ĐỂ LẬT NHANH)
 DEFENSE_SCENARIOS = [
-    "Kịch bản (F8): Bình thường — Bấm Tab->Shift+Q giữ nhịp dân.",
+    "Kịch bản phòng thủ: Bình thường — Bấm Tab->Shift+Q giữ nhịp dân.",
     "ĐỊCH ĐÁNH CỰC SỚM (Phút 8-11): Bịt móng Nhà E (Quick Wall) + Nâng Loom lấy 6 dân đập lại!",
     "ĐỊCH ĐÁNH ĐỜI 2 (Phút 11-15): Đẻ Giáo trị Ngựa / Ném lao trị Cung + Cắm Chòi canh mỏ vàng + Alt+F gọi cánh!",
     "ĐỊCH FAST CASTLE (Phút 17-22): Nâng Tường đá + Đẻ 6-8 Giáo (Pikeman) + Xây Chùa đẻ 2 Thầy tu thu phục Knight!",
@@ -143,9 +366,11 @@ class VoiceEngine:
 
 
 class TacticalOverlay:
-    def __init__(self, master, strategy_name, civ_name, voice_engine):
+    def __init__(self, master, strategy_name, civ_name, voice_engine, map_name="Đấu trường (Arena)"):
+        self.hotkeys = load_hotkey_config()
         self.win = tk.Toplevel(master)
-        self.win.title("AoE2 HUD v1.1")
+        position_name = strategy_name.split(" (", 1)[0]
+        self.win.title(f"AoE2 HUD v1.3 | {map_name} | {position_name} | {civ_name}")
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
         self.win.attributes("-alpha", 0.88)
@@ -154,7 +379,10 @@ class TacticalOverlay:
 
         self.strategy_name = strategy_name
         self.civ_name = civ_name
+        self.map_name = map_name
         self.voice = voice_engine
+        self._key_hook_handle = None
+        self._hotkey_handles = []
 
         self.running = False
         self.elapsed_real = 0.0
@@ -176,11 +404,15 @@ class TacticalOverlay:
         self.farms_built = 0
         self.has_lumber = False
         self.has_mill = False
+        self.docks_built = 0
+        self.forest_walls_built = 0
         self.first_military_time = None
         self.has_blacksmith = False
         self.last_tc_press = time.time()
         self.last_tc_warn = 0.0
-        self.live_feedback = "Chờ bấm F9 để bắt đầu theo dõi thao tác tay..."
+        self.live_feedback = (
+            f"Chờ bấm {self.hotkeys['hud_timer'].upper()} để bắt đầu theo dõi thao tác tay..."
+        )
 
         self._build_ui()
         self._bind_drag()
@@ -211,7 +443,11 @@ class TacticalOverlay:
         self.header = tk.Frame(self.win, bg="#1e2229", pady=2, padx=6)
         self.header.pack(fill="x")
 
-        self.lbl_time = tk.Label(self.header, text="00:00 [F9]", font=("Consolas", 9, "bold"), fg="#ff5252", bg="#1e2229")
+        self.lbl_time = tk.Label(
+            self.header,
+            text=f"00:00 [{self.hotkeys['hud_timer'].upper()}]",
+            font=("Consolas", 9, "bold"), fg="#ff5252", bg="#1e2229"
+        )
         self.lbl_time.pack(side="left")
 
         self.lbl_eapm = tk.Label(self.header, text=" | EAPM:0", font=("Consolas", 8, "bold"), fg="#4fc3f7", bg="#1e2229")
@@ -220,9 +456,14 @@ class TacticalOverlay:
         self.lbl_lock = tk.Label(self.header, text="🔒", font=("Segoe UI", 8), fg="#90a4ae", bg="#1e2229", padx=4)
         self.lbl_lock.pack(side="left")
 
-        short_civ = self.civ_name.split(" (")[0]
-        self.lbl_mode = tk.Label(self.header, text=short_civ, font=("Segoe UI", 8, "bold"), fg="#ffd54f", bg="#1e2229")
-        self.lbl_mode.pack(side="right")
+        position_name = self.strategy_name.split(" (", 1)[0]
+        self.lbl_context = tk.Label(
+            self.header,
+            text=f"{self.map_name} | {position_name} | {self.civ_name}",
+            font=("Segoe UI", 8, "bold"), fg="#ffd54f", bg="#1e2229",
+            justify="right", wraplength=420
+        )
+        self.lbl_context.pack(side="right")
 
         # Dòng phản hồi theo thao tác tay thực tế
         self.lbl_hand = tk.Label(self.win, text=self.live_feedback, font=("Consolas", 8, "bold"), fg="#00e5ff", bg="#161b22", anchor="w", padx=6, pady=2)
@@ -252,12 +493,67 @@ class TacticalOverlay:
         self.lbl_tip = tk.Label(self.detail_frame, text=DEFENSE_SCENARIOS[0], font=("Segoe UI", 8, "italic"), fg="#ff8a65", bg="#1a1d24", wraplength=340, justify="left", anchor="w", padx=6, pady=2)
         self.lbl_tip.pack(fill="x")
 
-        lbl_keys = tk.Label(
+        self.lbl_keys = tk.Label(
             self.detail_frame,
-            text="F6:Gọn | F7:Kéo | F8:Thủ | F9:Chạy | Alt+F:Kịch bản | Ctrl+F9:Reset",
+            text=self._shortcut_help_text(),
             font=("Consolas", 7), fg="#607d8b", bg="#121417", wraplength=340
         )
-        lbl_keys.pack(pady=1)
+        self.lbl_keys.pack(pady=1)
+
+    def _shortcut_help_text(self):
+        return (
+            f"{self.hotkeys['hud_compact'].upper()}:Gọn | "
+            f"{self.hotkeys['hud_lock'].upper()}:Kéo | "
+            f"{self.hotkeys['hud_cycle_tip'].upper()}:Thủ | "
+            f"{self.hotkeys['hud_timer'].upper()}:Chạy | "
+            f"{self.hotkeys['call_help'].upper()}:Kịch bản | "
+            f"{self.hotkeys['hud_reset_timer'].upper()}:Reset"
+        )
+
+    def _render_hotkeys(self, text):
+        replacements = {
+            "ctrl+f9": self.hotkeys["hud_reset_timer"].upper(),
+            "ctrl+a": self.hotkeys["select_barracks"].upper(),
+            "ctrl+s": self.hotkeys["select_archery_range"].upper(),
+            "ctrl+d": self.hotkeys["select_stable"].upper(),
+            "ctrl+f": self.hotkeys["select_siege_workshop"].upper(),
+            "ctrl+b": self.hotkeys["select_blacksmith"].upper(),
+            "q->q": f"{self.hotkeys['economy_prefix']}->{self.hotkeys['economy_house']}".upper(),
+            "q->e": f"{self.hotkeys['economy_prefix']}->{self.hotkeys['economy_lumber_camp']}".upper(),
+            "q->w": f"{self.hotkeys['economy_prefix']}->{self.hotkeys['economy_mill']}".upper(),
+            "q->a": f"{self.hotkeys['economy_prefix']}->{self.hotkeys['economy_farm']}".upper(),
+            "q->r": f"{self.hotkeys['economy_prefix']}->{self.hotkeys['economy_mining_camp']}".upper(),
+            "q->s": f"{self.hotkeys['economy_prefix']}->{self.hotkeys['economy_dock']}".upper(),
+            "q->z": f"{self.hotkeys['economy_prefix']}->{self.hotkeys['economy_palisade_wall']}".upper(),
+            "w->q": f"{self.hotkeys['military_prefix']}->{self.hotkeys['military_barracks']}".upper(),
+            "w->w": f"{self.hotkeys['military_prefix']}->{self.hotkeys['military_archery_range']}".upper(),
+            "w->e": f"{self.hotkeys['military_prefix']}->{self.hotkeys['military_stable']}".upper(),
+            "w->r": f"{self.hotkeys['military_prefix']}->{self.hotkeys['military_siege_workshop']}".upper(),
+            "tab": self.hotkeys["tc_train_primary"].upper(),
+            "shift+q": self.hotkeys["tc_queue_villager"].upper(),
+            "alt+f": self.hotkeys["call_help"].upper(),
+            "f6": self.hotkeys["hud_compact"].upper(),
+            "f7": self.hotkeys["hud_lock"].upper(),
+            "f8": self.hotkeys["hud_cycle_tip"].upper(),
+            "f9": self.hotkeys["hud_timer"].upper(),
+        }
+        pattern = re.compile(
+            r"(?<!\w)(?:"
+            + "|".join(re.escape(key) for key in sorted(replacements, key=len, reverse=True))
+            + r")(?!\w)",
+            re.IGNORECASE,
+        )
+        return pattern.sub(lambda match: replacements[match.group().lower()], text)
+
+    def _tc_train_reminder(self):
+        return (
+            f"{self.hotkeys['tc_train_primary'].upper()} -> "
+            f"{self.hotkeys['tc_queue_villager'].upper()}"
+        )
+
+    def _matches_hotkey(self, binding, name):
+        parts = binding.split("+")
+        return name == parts[-1] and self.held_modifiers == set(parts[:-1])
 
     def _on_key_event(self, event):
         name = (event.name or "").lower()
@@ -276,71 +572,144 @@ class TacticalOverlay:
             return
 
         now = time.time()
+        hud_hotkeys = (
+            "hud_compact", "hud_lock", "hud_cycle_tip",
+            "hud_timer", "hud_reset_timer",
+        )
+        is_hud_hotkey = any(
+            self._matches_hotkey(self.hotkeys[key], name)
+            for key in hud_hotkeys
+        )
 
-        if name not in ("f6", "f7", "f8", "f9", "shift", "ctrl", "alt"):
+        if not is_hud_hotkey:
             self.action_timestamps.append(now)
 
-        if name in ("tab", "h"):
+        if any(
+            self._matches_hotkey(self.hotkeys[key], name)
+            for key in ("tc_train_primary", "tc_train_secondary", "tc_queue_villager")
+        ):
             self.last_tc_press = now
+
+        if is_hud_hotkey:
+            self.last_key = ""
+            self.last_key_time = now
+            return
 
         if not self.running:
             self.last_key = name
             self.last_key_time = now
             return
 
-        if "alt" in self.held_modifiers and name == "f":
+        if self._matches_hotkey(self.hotkeys["call_help"], name):
             self.tip_idx = self._defense_scenario_for_time(self.elapsed_real * GAME_SPEED)
-            self.live_feedback = "Alt+F: Đã chọn kịch bản phòng thủ theo thời gian | Giữ nhịp dân: Tab -> Shift+Q"
-            self.voice.speak("Giữ nhịp đẻ dân. Bấm Tab rồi Shift Q.")
+            self.live_feedback = (
+                f"{self.hotkeys['call_help'].upper()}: Đã chọn kịch bản theo thời gian | "
+                f"Giữ nhịp dân: {self._tc_train_reminder()}"
+            )
+            self.voice.speak(
+                f"Giữ nhịp đẻ dân. Bấm {self.hotkeys['tc_train_primary']} "
+                f"rồi {self.hotkeys['tc_queue_villager']}."
+            )
             self.last_key = ""
             self.last_key_time = now
             return
 
-        if "ctrl" in self.held_modifiers and name in ("a", "s", "d", "f", "b"):
-            buildings = {
-                "a": "barracks",
-                "s": "archery_range",
-                "d": "stable",
-                "f": "siege_workshop",
-                "b": "blacksmith",
-            }
-            building = buildings[name]
-            if building == "blacksmith":
+        select_hotkeys = (
+            ("select_barracks", "barracks"),
+            ("select_archery_range", "archery_range"),
+            ("select_stable", "stable"),
+            ("select_siege_workshop", "siege_workshop"),
+            ("select_blacksmith", "blacksmith"),
+        )
+        selected_building = next(
+            (
+                building for key, building in select_hotkeys
+                if self._matches_hotkey(self.hotkeys[key], name)
+            ),
+            None,
+        )
+        if selected_building:
+            if selected_building == "blacksmith":
                 self.has_blacksmith = True
-            self._report_military_action(building, "Đã chọn")
+            self._report_military_action(selected_building, "Đã chọn")
+            self.last_key = ""
+            self.last_key_time = now
+            return
+
+        if self.held_modifiers:
             self.last_key = ""
             self.last_key_time = now
             return
 
         # Nhận diện chuỗi phím xây nhà dân sự và quân sự trong vòng 1.5 giây.
         if (now - self.last_key_time) <= 1.5:
-            if self.last_key == "q":
-                if name == "q":
+            if self.last_key == self.hotkeys["economy_prefix"]:
+                economy_actions = (
+                    ("economy_house", "house"),
+                    ("economy_lumber_camp", "lumber_camp"),
+                    ("economy_mill", "mill"),
+                    ("economy_farm", "farm"),
+                    ("economy_mining_camp", "mining_camp"),
+                    ("economy_dock", "dock"),
+                    ("economy_palisade_wall", "palisade_wall"),
+                )
+                action = next(
+                    (action for key, action in economy_actions if name == self.hotkeys[key]),
+                    None,
+                )
+                sequence = f"{self.hotkeys['economy_prefix'].upper()}->{name.upper()}"
+                if action == "house":
                     self.houses_built += 1
-                    self.live_feedback = f"Tay bấm Q->Q: Đã đặt ~{self.houses_built} Nhà E | Tiếp: Đẻ dân & gom thực"
-                elif name == "e":
+                    self.live_feedback = f"Tay bấm {sequence}: Đã đặt ~{self.houses_built} Nhà E | Tiếp: Đẻ dân & gom thực"
+                elif action == "lumber_camp":
                     self.has_lumber = True
-                    self.live_feedback = "Tay bấm Q->E: Đã đặt Nhà gỗ | Tiếp: Đủ 4 dân gỗ -> Dân 11 câu Heo"
-                elif name == "w":
+                    self.live_feedback = f"Tay bấm {sequence}: Đã đặt Nhà gỗ | Tiếp: Đủ 4 dân gỗ -> Dân 11 câu Heo"
+                elif action == "mill":
                     self.has_mill = True
-                    self.live_feedback = "Tay bấm Q->W: Đã đặt Nhà quả (Mill) | Tiếp: Đủ 4 dân quả"
-                elif name == "a":
+                    self.live_feedback = f"Tay bấm {sequence}: Đã đặt Nhà quả (Mill) | Tiếp: Đủ 4 dân quả"
+                elif action == "farm":
                     self.farms_built += 1
-                    self.live_feedback = f"Tay bấm Q->A: Đã đặt ~{self.farms_built}/16 Ruộng | Tiếp: Cứ 60 gỗ đóng tiếp"
-                elif name == "r":
-                    self.live_feedback = "Tay bấm Q->R: Đã đặt Mỏ Vàng/Đá | Tiếp: Giữ đều dân khai thác"
-            elif self.last_key == "w":
-                military_buildings = {
-                    "q": "barracks",
-                    "w": "archery_range",
-                    "e": "stable",
-                    "r": "siege_workshop",
-                }
-                building = military_buildings.get(name)
+                    self.live_feedback = f"Tay bấm {sequence}: Đã đặt ~{self.farms_built}/16 Ruộng | Tiếp: Cứ 60 gỗ đóng tiếp"
+                elif action == "mining_camp":
+                    self.live_feedback = f"Tay bấm {sequence}: Đã đặt Mỏ Vàng/Đá | Tiếp: Giữ đều dân khai thác"
+                elif action == "dock" and self.map_name == "Du mục (Nomad)":
+                    self.docks_built += 1
+                    self.live_feedback = (
+                        f"Tay bấm {sequence}: Đã ghi nhận Bến cảng #{self.docks_built} | "
+                        "Tiếp: Đẻ đủ 4-6 Thuyền cá"
+                    )
+                    self.voice.speak("Đã ghi nhận Bến cảng. Hãy đẻ bốn đến sáu thuyền cá.")
+                elif (
+                    action == "palisade_wall"
+                    and self.map_name == "Rừng tối tăm (Black Forest)"
+                    and int(self.elapsed_real * GAME_SPEED) < 180
+                ):
+                    self.forest_walls_built += 1
+                    self.live_feedback = (
+                        f"Tay bấm {sequence}: Đã ghi nhận tường gỗ #{self.forest_walls_built} | "
+                        "Kiểm tra đã khóa kín khe rừng"
+                    )
+                    self.voice.speak("Đã ghi nhận tường gỗ. Kiểm tra đã khóa kín khe rừng.")
+            elif self.last_key == self.hotkeys["military_prefix"]:
+                military_actions = (
+                    ("military_barracks", "barracks"),
+                    ("military_archery_range", "archery_range"),
+                    ("military_stable", "stable"),
+                    ("military_siege_workshop", "siege_workshop"),
+                )
+                building = next(
+                    (
+                        building for key, building in military_actions
+                        if name == self.hotkeys[key]
+                    ),
+                    None,
+                )
                 if building:
                     if self.first_military_time is None:
                         self.first_military_time = self.elapsed_real
                     self._report_military_action(building, "Đã đặt")
+                    sequence = f"{self.hotkeys['military_prefix'].upper()}->{name.upper()}"
+                    self.live_feedback = f"{sequence}: {self.live_feedback}"
 
         self.last_key = name
         self.last_key_time = now
@@ -364,7 +733,9 @@ class TacticalOverlay:
             else:
                 guidance = "Ngựa: ưu tiên Giáp Lò rèn, rồi Bloodlines."
         elif building == "archery_range":
-            if self.civ_name.startswith("Britons"):
+            if self.civ_name.startswith("Tây Ban Nha"):
+                guidance = "Conquistador/thuốc súng không hưởng Fletching, Bodkin Arrow hay Bracer; ưu tiên Giáp cung, Bloodlines, Husbandry."
+            elif self.civ_name.startswith("Britons"):
                 guidance = "Cung: Fletching/Bodkin Arrow trước, sau đó Yeomen; bỏ qua Thumb Ring."
             else:
                 guidance = "Cung: ưu tiên Fletching, rồi Bodkin Arrow."
@@ -375,7 +746,7 @@ class TacticalOverlay:
                 guidance = "Xưởng công thành: ưu tiên Ballistics ở Đại học."
         elif building == "blacksmith":
             if self.civ_name.startswith("Tây Ban Nha"):
-                guidance = "Lò rèn: nâng cấp không tốn Vàng."
+                guidance = "Lò rèn 0 Vàng; ưu tiên Giáp cung, Bloodlines, Husbandry, Ballistics. Thuốc súng không hưởng Fletching/Bodkin/Bracer."
             else:
                 guidance = "Lò rèn: ưu tiên nâng Giáp trước Công cho quân chủ lực."
         else:
@@ -399,14 +770,68 @@ class TacticalOverlay:
             and self.elapsed_real - self.first_military_time >= 90
         )
 
+    def _strategy_steps(self):
+        map_strategy = MAP_STRATEGIES[self.map_name]
+        return map_strategy["common"] + map_strategy.get(self.strategy_name, [])
+
     def _register_hooks(self):
-        keyboard.unhook_all()
-        keyboard.hook(self._on_key_event)
-        keyboard.add_hotkey("f6", self.toggle_compact)
-        keyboard.add_hotkey("f7", self.toggle_lock)
-        keyboard.add_hotkey("f8", self.cycle_tip)
-        keyboard.add_hotkey("f9", self.toggle_timer)
-        keyboard.add_hotkey("ctrl+f9", self.reset_timer)
+        self._key_hook_handle = keyboard.hook(self._on_key_event)
+        try:
+            self._register_global_hotkeys()
+        except Exception:
+            keyboard.unhook(self._key_hook_handle)
+            self._key_hook_handle = None
+            raise
+
+    def _register_global_hotkeys(self):
+        self._unregister_global_hotkeys()
+        callbacks = (
+            ("hud_compact", self.toggle_compact),
+            ("hud_lock", self.toggle_lock),
+            ("hud_cycle_tip", self.cycle_tip),
+            ("hud_timer", self.toggle_timer),
+            ("hud_reset_timer", self.reset_timer),
+        )
+        try:
+            for key, callback in callbacks:
+                self._hotkey_handles.append(
+                    keyboard.add_hotkey(self.hotkeys[key], callback)
+                )
+        except Exception:
+            self._unregister_global_hotkeys()
+            raise
+
+    def _unregister_global_hotkeys(self):
+        for handle in self._hotkey_handles:
+            keyboard.remove_hotkey(handle)
+        self._hotkey_handles.clear()
+
+    def suspend_input_tracking(self):
+        self._unregister_global_hotkeys()
+        if self._key_hook_handle is not None:
+            keyboard.unhook(self._key_hook_handle)
+            self._key_hook_handle = None
+
+    def resume_input_tracking(self, hotkeys):
+        self.hotkeys = validate_hotkey_config(hotkeys)
+        self.lbl_keys.config(text=self._shortcut_help_text())
+        added_hook = self._key_hook_handle is None
+        if added_hook:
+            self._key_hook_handle = keyboard.hook(self._on_key_event)
+        try:
+            self._register_global_hotkeys()
+        except Exception:
+            if added_hook and self._key_hook_handle is not None:
+                keyboard.unhook(self._key_hook_handle)
+                self._key_hook_handle = None
+            raise
+        game_sec = int(self.elapsed_real * GAME_SPEED)
+        mins, secs = divmod(game_sec, 60)
+        status = "RUN" if self.running else f"PAUSE({self.hotkeys['hud_timer'].upper()})"
+        self.lbl_time.config(text=f"{mins:02d}:{secs:02d} [{status}]")
+
+    def stop_listeners(self):
+        self.suspend_input_tracking()
 
     def toggle_compact(self):
         self.compact_mode = not self.compact_mode
@@ -426,7 +851,10 @@ class TacticalOverlay:
             now = time.time()
             self.last_tick = now
             self.last_tc_press = now
-            self.live_feedback = "Đang theo dõi phím: Bấm Q->Q xây ngay 2 Nhà E đầu trận!"
+            self.live_feedback = (
+                f"Đang theo dõi phím: Bấm {self.hotkeys['economy_prefix'].upper()}->"
+                f"{self.hotkeys['economy_house'].upper()} xây ngay 2 Nhà E đầu trận!"
+            )
             winsound.Beep(880, 100)
         else:
             winsound.Beep(440, 100)
@@ -443,11 +871,19 @@ class TacticalOverlay:
         self.last_key_time = 0.0
         self.houses_built = 0
         self.farms_built = 0
+        self.has_lumber = False
+        self.has_mill = False
+        self.docks_built = 0
+        self.forest_walls_built = 0
         self.first_military_time = None
         self.has_blacksmith = False
+        self.last_tc_press = time.time()
+        self.last_tc_warn = 0.0
         self.held_modifiers.clear()
         self.action_timestamps.clear()
-        self.live_feedback = "Đã Reset — Bấm F9 khi vào trận mới."
+        self.live_feedback = (
+            f"Đã Reset — Bấm {self.hotkeys['hud_timer'].upper()} khi vào trận mới."
+        )
         winsound.Beep(330, 120)
 
     def _update_loop(self):
@@ -464,16 +900,21 @@ class TacticalOverlay:
 
         game_sec = int(self.elapsed_real * GAME_SPEED)
         mins, secs = divmod(game_sec, 60)
-        status = "RUN" if self.running else "PAUSE(F9)"
+        status = "RUN" if self.running else f"PAUSE({self.hotkeys['hud_timer'].upper()})"
         self.lbl_time.config(text=f"{mins:02d}:{secs:02d} [{status}]", fg="#00e676" if self.running else "#ff5252")
 
         # Cảnh báo quên bấm TC hoặc nâng cấp Lò rèn.
         tc_idle_sec = now - self.last_tc_press
         alerts = []
         if self._should_warn_blacksmith():
-            alerts.append("⚠ Đã có nhà quân 90s: Bấm Ctrl+B nâng Giáp/Công!")
+            alerts.append(
+                f"⚠ Đã có nhà quân 90s: Bấm {self.hotkeys['select_blacksmith'].upper()} nâng Giáp/Công!"
+            )
         if self.running and game_sec < 1800 and tc_idle_sec > 28:
-            alerts.append(f"⚠ {int(tc_idle_sec)}s chưa bấm TC! Bấm Tab -> Shift+Q ngay")
+            alerts.append(
+                f"⚠ {int(tc_idle_sec)}s chưa bấm TC! "
+                f"Bấm {self._tc_train_reminder()} ngay"
+            )
 
         if alerts:
             self.lbl_alert.config(text=" | ".join(alerts))
@@ -487,7 +928,7 @@ class TacticalOverlay:
                 self.lbl_alert.pack_forget()
 
         # Cập nhật bước chiến thuật chung
-        steps = STRATEGIES[self.strategy_name]
+        steps = self._strategy_steps()
         curr_idx = 0
         for i, (t, _, _) in enumerate(steps):
             if game_sec >= t:
@@ -498,9 +939,9 @@ class TacticalOverlay:
         if self.running and curr_idx != self.last_step_idx:
             self.last_step_idx = curr_idx
             winsound.Beep(1000, 80)
-            self.voice.speak(steps[curr_idx][2])
+            self.voice.speak(self._render_hotkeys(steps[curr_idx][2]))
 
-        self.lbl_current.config(text=f"▶ {steps[curr_idx][1]}")
+        self.lbl_current.config(text=f"▶ {self._render_hotkeys(steps[curr_idx][1])}")
 
         # Cập nhật gợi ý công nghệ chuyên biệt của Văn minh theo mốc thời gian
         civ_alerts = CIV_PROFILES[self.civ_name]["special_alerts"]
@@ -514,42 +955,188 @@ class TacticalOverlay:
         if civ_idx >= 0:
             if self.running and civ_idx != self.last_civ_idx:
                 self.last_civ_idx = civ_idx
-                self.voice.speak(civ_alerts[civ_idx][2])
-            self.lbl_civ.config(text=f"★ CÔNG NGHỆ VĂN MINH: {civ_alerts[civ_idx][1]}")
+                self.voice.speak(self._render_hotkeys(civ_alerts[civ_idx][2]))
+            self.lbl_civ.config(
+                text=f"★ CÔNG NGHỆ VĂN MINH: {self._render_hotkeys(civ_alerts[civ_idx][1])}"
+            )
         else:
             self.lbl_civ.config(text=f"★ {CIV_PROFILES[self.civ_name]['passive']}")
 
         if not self.compact_mode:
-            self.lbl_tip.config(text=DEFENSE_SCENARIOS[self.tip_idx])
+            self.lbl_tip.config(
+                text=self._render_hotkeys(DEFENSE_SCENARIOS[self.tip_idx])
+            )
 
         self.win.after(250, self._update_loop)
+
+
+class HotkeyDialog:
+    def __init__(self, master, hotkeys, on_save, on_close):
+        self.window = tk.Toplevel(master)
+        self.window.title("Cài đặt phím tắt")
+        self.window.geometry("660x570")
+        self.window.resizable(False, False)
+        self.window.transient(master)
+        self.window.attributes("-topmost", True)
+
+        self.hotkeys = copy.deepcopy(hotkeys)
+        self.on_save = on_save
+        self.on_close = on_close
+        self.closed = False
+
+        tk.Label(
+            self.window,
+            text="Chọn một mục rồi bấm Gán lại. Nhấn Esc để hủy thao tác ghi phím.",
+            font=("Segoe UI", 9), anchor="w", padx=12, pady=10
+        ).pack(fill="x")
+
+        table_frame = tk.Frame(self.window, padx=12)
+        table_frame.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(
+            table_frame,
+            columns=("group", "action", "binding"),
+            show="headings",
+            selectmode="browse",
+            height=18,
+        )
+        self.tree.heading("group", text="Nhóm")
+        self.tree.heading("action", text="Thao tác")
+        self.tree.heading("binding", text="Phím hiện tại")
+        self.tree.column("group", width=155, stretch=False)
+        self.tree.column("action", width=340, stretch=True)
+        self.tree.column("binding", width=130, stretch=False)
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        for group, fields in HOTKEY_FIELD_GROUPS:
+            for key, label in fields:
+                self.tree.insert(
+                    "", "end", iid=key,
+                    values=(group, label, self.hotkeys[key].upper())
+                )
+        self.tree.selection_set(next(iter(DEFAULT_HOTKEYS)))
+
+        self.status = tk.StringVar(value="Phím chuỗi xây dựng chỉ nhận một phím đơn.")
+        tk.Label(
+            self.window, textvariable=self.status, font=("Segoe UI", 8),
+            fg="#607d8b", anchor="w", padx=12, pady=6
+        ).pack(fill="x")
+
+        buttons = tk.Frame(self.window, padx=12, pady=8)
+        buttons.pack(fill="x")
+        tk.Button(
+            buttons, text="Gán lại phím", command=self.capture_selected
+        ).pack(side="left")
+        tk.Button(
+            buttons, text="Lưu cấu hình", command=self.save
+        ).pack(side="right", padx=(6, 0))
+        tk.Button(
+            buttons, text="Hủy", command=self.close
+        ).pack(side="right")
+
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+        self.window.grab_set()
+        self.window.lift()
+
+    def capture_selected(self):
+        selection = self.tree.selection()
+        if not selection:
+            self.status.set("Hãy chọn một thao tác cần gán phím.")
+            return
+
+        key = selection[0]
+        if key in SEQUENCE_HOTKEYS:
+            self.status.set("Nhấn một phím đơn; nhấn Esc để hủy.")
+        else:
+            self.status.set("Nhấn tổ hợp phím; nhấn Esc để hủy.")
+        self.window.update_idletasks()
+
+        try:
+            binding = keyboard.read_hotkey(suppress=False)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Không đọc được phím", str(error), parent=self.window)
+            self.status.set("Không thể ghi phím. Hãy thử lại.")
+            return
+
+        binding = binding.strip().lower()
+        if binding in ("esc", "escape"):
+            self.status.set("Đã hủy thao tác ghi phím.")
+            return
+        try:
+            binding = _validate_hotkey_binding(key, binding)
+        except ValueError as error:
+            messagebox.showerror("Phím không hợp lệ", str(error), parent=self.window)
+            self.status.set("Phím chưa được thay đổi.")
+            return
+
+        self.hotkeys[key] = binding
+        self.tree.set(key, "binding", binding.upper())
+        self.status.set(f"Đã gán {binding.upper()}. Lưu cấu hình để áp dụng.")
+
+    def save(self):
+        try:
+            self.hotkeys = validate_hotkey_config(self.hotkeys)
+            save_hotkey_config(self.hotkeys)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Không lưu được cấu hình", str(error), parent=self.window)
+            return
+
+        self.on_save(copy.deepcopy(self.hotkeys))
+        messagebox.showinfo(
+            "Đã lưu", "Cấu hình phím tắt đã được lưu vào config.json.",
+            parent=self.window
+        )
+        self.close()
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.window.grab_release()
+        self.window.destroy()
+        self.on_close()
 
 
 class LauncherApp:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("AoE2:DE Tactical Companion v1.1")
-        self.root.geometry("430x310")
+        self.root.title("AoE2:DE Tactical Companion v1.3")
+        self.root.geometry("430x410")
         self.root.configure(bg="#181b20")
         self.root.resizable(False, False)
 
+        try:
+            self.hotkeys = load_hotkey_config()
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Lỗi config.json", str(error), parent=self.root)
+            self.root.destroy()
+            raise
+
         self.voice = VoiceEngine()
         self.hud = None
+        self.hotkey_dialog = None
         self._build_launcher()
 
     def _build_launcher(self):
-        tk.Label(self.root, text="AOE2:DE TACTICAL COMPANION v1.1", font=("Segoe UI", 12, "bold"), fg="#ffd54f", bg="#181b20").pack(pady=(15, 4))
+        tk.Label(self.root, text="AOE2:DE TACTICAL COMPANION v1.3", font=("Segoe UI", 12, "bold"), fg="#ffd54f", bg="#181b20").pack(pady=(15, 4))
         tk.Label(self.root, text="Lý thuyết chuẩn • Theo dõi phím thực tế • Công nghệ Văn minh", font=("Segoe UI", 8), fg="#90a4ae", bg="#181b20").pack(pady=(0, 14))
 
         frame = tk.Frame(self.root, bg="#181b20", padx=25)
         frame.pack(fill="x")
 
-        tk.Label(frame, text="1. Chọn Vị trí thi đấu:", font=("Segoe UI", 9, "bold"), fg="#ffffff", bg="#181b20", anchor="w").pack(fill="x")
+        tk.Label(frame, text="1. Chọn Bản đồ:", font=("Segoe UI", 9, "bold"), fg="#ffffff", bg="#181b20", anchor="w").pack(fill="x")
+        self.cb_map = ttk.Combobox(frame, values=list(MAP_STRATEGIES.keys()), state="readonly")
+        self.cb_map.current(0)
+        self.cb_map.pack(fill="x", pady=(3, 10))
+
+        tk.Label(frame, text="2. Chọn Vị trí thi đấu:", font=("Segoe UI", 9, "bold"), fg="#ffffff", bg="#181b20", anchor="w").pack(fill="x")
         self.cb_pos = ttk.Combobox(frame, values=list(STRATEGIES.keys()), state="readonly")
         self.cb_pos.current(0)
         self.cb_pos.pack(fill="x", pady=(3, 10))
 
-        tk.Label(frame, text="2. Chọn Văn minh của bạn:", font=("Segoe UI", 9, "bold"), fg="#ffffff", bg="#181b20", anchor="w").pack(fill="x")
+        tk.Label(frame, text="3. Chọn Văn minh của bạn:", font=("Segoe UI", 9, "bold"), fg="#ffffff", bg="#181b20", anchor="w").pack(fill="x")
         self.cb_civ = ttk.Combobox(frame, values=list(CIV_PROFILES.keys()), state="readonly")
         self.cb_civ.current(0)
         self.cb_civ.pack(fill="x", pady=(3, 10))
@@ -562,6 +1149,14 @@ class LauncherApp:
             command=lambda: setattr(self.voice, "enabled", self.var_voice.get())
         ).pack(anchor="w", pady=(0, 14))
 
+        btn_hotkeys = tk.Button(
+            self.root, text="⚙ Cài đặt phím tắt", font=("Segoe UI", 9, "bold"),
+            fg="#ffffff", bg="#37474f", activebackground="#455a64",
+            relief="flat", pady=6, cursor="hand2",
+            command=self.open_hotkey_dialog
+        )
+        btn_hotkeys.pack(fill="x", padx=25, pady=(0, 8))
+
         btn_launch = tk.Button(
             self.root, text="▶ KHỞI CHẠY HUD OVERLAY", font=("Segoe UI", 10, "bold"),
             fg="#121417", bg="#00e676", activebackground="#00c853", relief="flat", pady=8, cursor="hand2",
@@ -569,10 +1164,40 @@ class LauncherApp:
         )
         btn_launch.pack(fill="x", padx=25)
 
+    def open_hotkey_dialog(self):
+        if self.hotkey_dialog and self.hotkey_dialog.window.winfo_exists():
+            self.hotkey_dialog.window.lift()
+            return
+        if self.hud and self.hud.win.winfo_exists():
+            self.hud.suspend_input_tracking()
+        self.hotkey_dialog = HotkeyDialog(
+            self.root, self.hotkeys, self._save_hotkeys, self._hotkey_dialog_closed
+        )
+
+    def _save_hotkeys(self, hotkeys):
+        self.hotkeys = validate_hotkey_config(hotkeys)
+
+    def _hotkey_dialog_closed(self):
+        self.hotkey_dialog = None
+        if self.hud and self.hud.win.winfo_exists():
+            try:
+                self.hud.resume_input_tracking(self.hotkeys)
+            except (OSError, ValueError) as error:
+                messagebox.showerror(
+                    "Không đăng ký được phím tắt", str(error), parent=self.root
+                )
+
     def launch_hud(self):
         if self.hud and self.hud.win.winfo_exists():
+            self.hud.stop_listeners()
             self.hud.win.destroy()
-        self.hud = TacticalOverlay(self.root, self.cb_pos.get(), self.cb_civ.get(), self.voice)
+        self.hud = None
+        try:
+            self.hud = TacticalOverlay(
+                self.root, self.cb_pos.get(), self.cb_civ.get(), self.voice, self.cb_map.get()
+            )
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Lỗi config.json", str(error), parent=self.root)
 
     def run(self):
         self.root.mainloop()

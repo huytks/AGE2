@@ -16,3 +16,18 @@
 - Nhan dien `Alt+F`, chon kich ban phong thu theo thoi gian tran va nhac giu nhip dan `Tab -> Shift+Q`.
 - Cap nhat giao dien va `PROJECT_SPEC.md` len v1.1; giu nguyen phim tat HUD va nguyen tac Anti-Cheat.
 - Kiem thu mo phong cac to hop xay/chon nha, goi y theo van minh, moc canh bao 90 giay, `Alt+F`, chuoi `Q->Q`; Pylance khong bao loi cu phap/diagnostic.
+
+## v1.2
+
+- Them Combobox chon Arena, Black Forest va Nomad, cung giao an/loi nhac rieng theo ban do va nhanh Pocket/Flank tren Arena.
+- Hien thi ban do, vi tri va van minh tren tieu de HUD; nang nhan ban launcher/HUD va `PROJECT_SPEC.md` len v1.2.
+- Kiem thu timeline map va nhanh Arena, xac nhan khong thay doi phim tat HUD va nguyen tac Anti-Cheat.
+
+## v1.3
+
+- Them tao mac dinh, doc/ghi va kiem tra `config.json`; bo qua file cau hinh ca nhan bang `.gitignore`.
+- Them `HotkeyDialog` ghi phim qua `keyboard.read_hotkey`, cho phep cau hinh TC, xay nha kinh te/nha quan, chon nha quan va phim HUD.
+- Chuyen nhan dien chuoi phim, TC va phim HUD sang doc gia tri config; tam dung listener khi mo dialog va dang ky lai sau khi dong.
+- Them nhan dien `Q->S` dem Ben cang Nomad va `Q->Z` xac nhan tuong go Black Forest trong 3 phut dau.
+- Sua goi y Tay Ban Nha: Conquistador/linh thuoc sung khong huong sat thuong/tam ban tu nang cap cung; uu tien giap, Bloodlines, Husbandry va Ballistics.
+- Kiem thu tao/doc/ghi config, phim tuy chinh, hai chuoi ban do va goi y Tay Ban Nha; Pylance khong bao loi cu phap/diagnostic.
