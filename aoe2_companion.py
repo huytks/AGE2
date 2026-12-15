@@ -55,6 +55,31 @@ CIV_PROFILES = {
             (1750, "Đời 4: Nâng Arbalester + Yeomen (Lâu đài) để bắn vượt tầm mọi trụ!", "Nâng Arbalester và Yeomen."),
         ],
     },
+    "Khmer": {
+        "passive": "Không cần xây nhà điều kiện để lên đời | Nông dân làm ruộng không cần nộp Thực ở TC/Mill.",
+        "special_alerts": [
+            (0, "Đời 1: Không cần nhà điều kiện để lên đời; nông dân làm ruộng không cần về TC/Mill nộp Thực.", "Khmer không cần nhà điều kiện; dân làm ruộng không cần nộp Thực."),
+            (850, "Lên Đời 3 sớm: Tận dụng nhịp lên đời linh hoạt, chuẩn bị chuyển sang quân chủ lực.", "Khmer nên chủ động lên Đời ba sớm."),
+            (1050, "Đời 3: Dựng Lâu đài xả Voi Ballista; dùng quân cơ động hỗ trợ.", "Đời ba, dùng Voi Ballista làm quân chủ lực."),
+            (1600, "Đời 4: Bổ sung Hussar để quấy phá và hỗ trợ đội hình Voi Ballista.", "Đời bốn, bổ sung Hussar cho đội hình."),
+        ],
+    },
+    "Mongols (Mông Cổ)": {
+        "passive": "Thợ săn làm thịt nhanh hơn +40%.",
+        "special_alerts": [
+            (0, "Đời 1: Câu Heo và lùa Hươu cực sớm để tận dụng tốc độ săn +40%.", "Mông Cổ: câu Heo và lùa Hươu thật sớm."),
+            (480, "Đời 1: Nhắm lên Đời 2 ở 18-19 dân; ưu tiên thịt từ Heo và Hươu.", "Nhắm lên đời hai ở mười tám đến mười chín dân."),
+            (900, "Đời 3: Dựng Lâu đài xả Mangudai, kết hợp Xe húc tốc độ cao.", "Đời ba, kết hợp Mangudai với Xe húc tốc độ cao."),
+            (1550, "Đời 4: Nâng cấp đội Mangudai và dùng Xe húc siêu tốc phá công trình.", "Đời bốn, dùng Mangudai và Xe húc siêu tốc."),
+        ],
+    },
+    "Bohemians": {
+        "passive": "Nâng cấp Lò rèn dùng Thực thay Vàng | Công nghệ Tu viện rẻ hơn 50%.",
+        "special_alerts": [
+            (930, "Đời 3: Xây Xưởng công thành, xả Xe pháo (Hussite Wagon) làm tuyến quân chủ lực.", "Đời ba, xây Xe pháo Hussite Wagon."),
+            (1500, "Đời 4: Nâng Houfnice và Halberdier; phối hợp cùng Hussite Wagon.", "Đời bốn, kết hợp Houfnice, Halberdier và Hussite Wagon."),
+        ],
+    },
 }
 
 # 2. LÝ THUYẾT KINH TẾ & TIMELINE CHUẨN (4V4)
