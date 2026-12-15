@@ -145,7 +145,7 @@ class VoiceEngine:
 class TacticalOverlay:
     def __init__(self, master, strategy_name, civ_name, voice_engine):
         self.win = tk.Toplevel(master)
-        self.win.title("AoE2 HUD v1.0")
+        self.win.title("AoE2 HUD v1.1")
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
         self.win.attributes("-alpha", 0.88)
@@ -171,10 +171,13 @@ class TacticalOverlay:
         self.action_timestamps = []
         self.last_key = ""
         self.last_key_time = 0.0
+        self.held_modifiers = set()
         self.houses_built = 0
         self.farms_built = 0
         self.has_lumber = False
         self.has_mill = False
+        self.first_military_time = None
+        self.has_blacksmith = False
         self.last_tc_press = time.time()
         self.last_tc_warn = 0.0
         self.live_feedback = "Chờ bấm F9 để bắt đầu theo dõi thao tác tay..."
@@ -226,7 +229,10 @@ class TacticalOverlay:
         self.lbl_hand.pack(fill="x")
 
         # Dòng cảnh báo khẩn cấp
-        self.lbl_alert = tk.Label(self.win, text="", font=("Segoe UI", 8, "bold"), fg="#ff5252", bg="#121417", anchor="w")
+        self.lbl_alert = tk.Label(
+            self.win, text="", font=("Segoe UI", 8, "bold"), fg="#ff5252",
+            bg="#121417", anchor="w", wraplength=340, justify="left"
+        )
 
         # Bước chiến thuật chính
         self.lbl_current = tk.Label(self.win, text="", font=("Segoe UI", 9, "bold"), fg="#ffffff", bg="#121417", wraplength=340, justify="left", anchor="w")
@@ -246,14 +252,30 @@ class TacticalOverlay:
         self.lbl_tip = tk.Label(self.detail_frame, text=DEFENSE_SCENARIOS[0], font=("Segoe UI", 8, "italic"), fg="#ff8a65", bg="#1a1d24", wraplength=340, justify="left", anchor="w", padx=6, pady=2)
         self.lbl_tip.pack(fill="x")
 
-        lbl_keys = tk.Label(self.detail_frame, text="F6:Gọn | F7:Kéo | F8:Thủ nhà | F9:Chạy | Ctrl+F9:Reset", font=("Consolas", 7), fg="#607d8b", bg="#121417")
+        lbl_keys = tk.Label(
+            self.detail_frame,
+            text="F6:Gọn | F7:Kéo | F8:Thủ | F9:Chạy | Alt+F:Kịch bản | Ctrl+F9:Reset",
+            font=("Consolas", 7), fg="#607d8b", bg="#121417", wraplength=340
+        )
         lbl_keys.pack(pady=1)
 
     def _on_key_event(self, event):
+        name = (event.name or "").lower()
+        for side in ("left ", "right "):
+            if name.startswith(side):
+                name = name[len(side):]
+                break
+
+        if name in ("ctrl", "alt", "shift"):
+            if event.event_type == "down":
+                self.held_modifiers.add(name)
+            else:
+                self.held_modifiers.discard(name)
+            return
         if event.event_type != "down":
             return
+
         now = time.time()
-        name = (event.name or "").lower()
 
         if name not in ("f6", "f7", "f8", "f9", "shift", "ctrl", "alt"):
             self.action_timestamps.append(now)
@@ -261,25 +283,121 @@ class TacticalOverlay:
         if name in ("tab", "h"):
             self.last_tc_press = now
 
-        # Nhận diện chuỗi phím xây nhà thực tế (Q -> Q/W/E/R/A) trong vòng 1.5 giây
-        if self.running and self.last_key == "q" and (now - self.last_key_time) <= 1.5:
-            if name == "q":
-                self.houses_built += 1
-                self.live_feedback = f"Tay bấm Q->Q: Đã đặt ~{self.houses_built} Nhà E | Tiếp: Đẻ dân & gom thực"
-            elif name == "e":
-                self.has_lumber = True
-                self.live_feedback = "Tay bấm Q->E: Đã đặt Nhà gỗ | Tiếp: Đủ 4 dân gỗ -> Dân 11 câu Heo"
-            elif name == "w":
-                self.has_mill = True
-                self.live_feedback = "Tay bấm Q->W: Đã đặt Nhà quả (Mill) | Tiếp: Đủ 4 dân quả"
-            elif name == "a":
-                self.farms_built += 1
-                self.live_feedback = f"Tay bấm Q->A: Đã đặt ~{self.farms_built}/16 Ruộng | Tiếp: Cứ 60 gỗ đóng tiếp"
-            elif name == "r":
-                self.live_feedback = "Tay bấm Q->R: Đã đặt Mỏ Vàng/Đá | Tiếp: Giữ đều dân khai thác"
+        if not self.running:
+            self.last_key = name
+            self.last_key_time = now
+            return
+
+        if "alt" in self.held_modifiers and name == "f":
+            self.tip_idx = self._defense_scenario_for_time(self.elapsed_real * GAME_SPEED)
+            self.live_feedback = "Alt+F: Đã chọn kịch bản phòng thủ theo thời gian | Giữ nhịp dân: Tab -> Shift+Q"
+            self.voice.speak("Giữ nhịp đẻ dân. Bấm Tab rồi Shift Q.")
+            self.last_key = ""
+            self.last_key_time = now
+            return
+
+        if "ctrl" in self.held_modifiers and name in ("a", "s", "d", "f", "b"):
+            buildings = {
+                "a": "barracks",
+                "s": "archery_range",
+                "d": "stable",
+                "f": "siege_workshop",
+                "b": "blacksmith",
+            }
+            building = buildings[name]
+            if building == "blacksmith":
+                self.has_blacksmith = True
+            self._report_military_action(building, "Đã chọn")
+            self.last_key = ""
+            self.last_key_time = now
+            return
+
+        # Nhận diện chuỗi phím xây nhà dân sự và quân sự trong vòng 1.5 giây.
+        if (now - self.last_key_time) <= 1.5:
+            if self.last_key == "q":
+                if name == "q":
+                    self.houses_built += 1
+                    self.live_feedback = f"Tay bấm Q->Q: Đã đặt ~{self.houses_built} Nhà E | Tiếp: Đẻ dân & gom thực"
+                elif name == "e":
+                    self.has_lumber = True
+                    self.live_feedback = "Tay bấm Q->E: Đã đặt Nhà gỗ | Tiếp: Đủ 4 dân gỗ -> Dân 11 câu Heo"
+                elif name == "w":
+                    self.has_mill = True
+                    self.live_feedback = "Tay bấm Q->W: Đã đặt Nhà quả (Mill) | Tiếp: Đủ 4 dân quả"
+                elif name == "a":
+                    self.farms_built += 1
+                    self.live_feedback = f"Tay bấm Q->A: Đã đặt ~{self.farms_built}/16 Ruộng | Tiếp: Cứ 60 gỗ đóng tiếp"
+                elif name == "r":
+                    self.live_feedback = "Tay bấm Q->R: Đã đặt Mỏ Vàng/Đá | Tiếp: Giữ đều dân khai thác"
+            elif self.last_key == "w":
+                military_buildings = {
+                    "q": "barracks",
+                    "w": "archery_range",
+                    "e": "stable",
+                    "r": "siege_workshop",
+                }
+                building = military_buildings.get(name)
+                if building:
+                    if self.first_military_time is None:
+                        self.first_military_time = self.elapsed_real
+                    self._report_military_action(building, "Đã đặt")
 
         self.last_key = name
         self.last_key_time = now
+
+    @staticmethod
+    def _defense_scenario_for_time(game_sec):
+        if game_sec >= 1800:
+            return 5
+        if game_sec >= 1020:
+            return 3
+        if game_sec >= 660:
+            return 2
+        if game_sec >= 480:
+            return 1
+        return 0
+
+    def _report_military_action(self, building, action):
+        if building == "stable":
+            if self.civ_name.startswith("Franks"):
+                guidance = "Ngựa: ưu tiên Giáp Lò rèn; Franks bỏ qua Bloodlines."
+            else:
+                guidance = "Ngựa: ưu tiên Giáp Lò rèn, rồi Bloodlines."
+        elif building == "archery_range":
+            if self.civ_name.startswith("Britons"):
+                guidance = "Cung: Fletching/Bodkin Arrow trước, sau đó Yeomen; bỏ qua Thumb Ring."
+            else:
+                guidance = "Cung: ưu tiên Fletching, rồi Bodkin Arrow."
+        elif building == "siege_workshop":
+            if self.civ_name in ("Romans (La Mã)", "Khmer"):
+                guidance = "Xưởng công thành: dùng Bọ cạp và nghiên cứu Ballistics."
+            else:
+                guidance = "Xưởng công thành: ưu tiên Ballistics ở Đại học."
+        elif building == "blacksmith":
+            if self.civ_name.startswith("Tây Ban Nha"):
+                guidance = "Lò rèn: nâng cấp không tốn Vàng."
+            else:
+                guidance = "Lò rèn: ưu tiên nâng Giáp trước Công cho quân chủ lực."
+        else:
+            guidance = "Nhà lính: ưu tiên nâng Giáp bộ binh tại Lò rèn."
+
+        building_names = {
+            "barracks": "Nhà lính",
+            "archery_range": "Nhà cung",
+            "stable": "Chuồng ngựa",
+            "siege_workshop": "Xưởng công thành",
+            "blacksmith": "Lò rèn",
+        }
+        self.live_feedback = f"{action} {building_names[building]} | {guidance}"
+        self.voice.speak(guidance)
+
+    def _should_warn_blacksmith(self):
+        return (
+            self.running
+            and self.first_military_time is not None
+            and not self.has_blacksmith
+            and self.elapsed_real - self.first_military_time >= 90
+        )
 
     def _register_hooks(self):
         keyboard.unhook_all()
@@ -321,8 +439,13 @@ class TacticalOverlay:
         self.elapsed_real = 0.0
         self.last_step_idx = -1
         self.last_civ_idx = -1
+        self.last_key = ""
+        self.last_key_time = 0.0
         self.houses_built = 0
         self.farms_built = 0
+        self.first_military_time = None
+        self.has_blacksmith = False
+        self.held_modifiers.clear()
         self.action_timestamps.clear()
         self.live_feedback = "Đã Reset — Bấm F9 khi vào trận mới."
         winsound.Beep(330, 120)
@@ -344,13 +467,19 @@ class TacticalOverlay:
         status = "RUN" if self.running else "PAUSE(F9)"
         self.lbl_time.config(text=f"{mins:02d}:{secs:02d} [{status}]", fg="#00e676" if self.running else "#ff5252")
 
-        # Cảnh báo quên bấm TC đẻ dân trước phút 30
+        # Cảnh báo quên bấm TC hoặc nâng cấp Lò rèn.
         tc_idle_sec = now - self.last_tc_press
+        alerts = []
+        if self._should_warn_blacksmith():
+            alerts.append("⚠ Đã có nhà quân 90s: Bấm Ctrl+B nâng Giáp/Công!")
         if self.running and game_sec < 1800 and tc_idle_sec > 28:
-            self.lbl_alert.config(text=f"⚠ {int(tc_idle_sec)}s chưa bấm TC! Bấm Tab -> Shift+Q ngay")
+            alerts.append(f"⚠ {int(tc_idle_sec)}s chưa bấm TC! Bấm Tab -> Shift+Q ngay")
+
+        if alerts:
+            self.lbl_alert.config(text=" | ".join(alerts))
             if not self.lbl_alert.winfo_ismapped():
                 self.lbl_alert.pack(fill="x", padx=6, before=self.lbl_current)
-            if now - self.last_tc_warn > 25:
+            if self.running and game_sec < 1800 and tc_idle_sec > 28 and now - self.last_tc_warn > 25:
                 self.last_tc_warn = now
                 self.voice.speak("Quên đẻ dân rồi!")
         else:
@@ -399,7 +528,7 @@ class TacticalOverlay:
 class LauncherApp:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("AoE2:DE Tactical Companion v1.0")
+        self.root.title("AoE2:DE Tactical Companion v1.1")
         self.root.geometry("430x310")
         self.root.configure(bg="#181b20")
         self.root.resizable(False, False)
@@ -409,7 +538,7 @@ class LauncherApp:
         self._build_launcher()
 
     def _build_launcher(self):
-        tk.Label(self.root, text="AOE2:DE TACTICAL COMPANION v1.0", font=("Segoe UI", 12, "bold"), fg="#ffd54f", bg="#181b20").pack(pady=(15, 4))
+        tk.Label(self.root, text="AOE2:DE TACTICAL COMPANION v1.1", font=("Segoe UI", 12, "bold"), fg="#ffd54f", bg="#181b20").pack(pady=(15, 4))
         tk.Label(self.root, text="Lý thuyết chuẩn • Theo dõi phím thực tế • Công nghệ Văn minh", font=("Segoe UI", 8), fg="#90a4ae", bg="#181b20").pack(pady=(0, 14))
 
         frame = tk.Frame(self.root, bg="#181b20", padx=25)
